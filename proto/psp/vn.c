@@ -1,0 +1,2290 @@
+/* PSPURP Ren'Py-subset player (prototype). MIT.
+ * Plays the output of proto/convert.py: script.bin + img/*.tex + aud/*.mp3|pcm + font.bin.
+ * argv[1] = game folder (else the EBOOT's folder), argv[2] = EBOOT to return to. L+R+Start quits.
+ * Cross: advance / choose. Start: Save/Load/Quit menu. R held: skip. Circle: back in menus. */
+#include <pspkernel.h>
+#include <pspdisplay.h>
+#include <pspgu.h>
+#include <pspctrl.h>
+#include <psppower.h>
+#include <pspsdk.h>
+#include <pspdebug.h>
+#include <time.h>
+#include <psprtc.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <malloc.h>
+#include <zlib.h>
+#include <math.h>
+
+#include "vn_audio.h"
+#include "vn_movie.h"
+#include "psp_exec.h"
+#include "lastrun.h"
+#include "pspurp_flip.h"
+#include "pspurp_remote.h"
+
+PSP_MODULE_INFO("PSPURPRenPy", 0, 1, 0);
+PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
+PSP_HEAP_SIZE_KB(-1024);
+
+#ifndef VN_VERSION
+#define VN_VERSION "proto"
+#endif
+#define SCR_W 480
+#define SCR_H 272
+#define BUF_W 512
+#define FB_BYTES (BUF_W * SCR_H * 4)
+#define SNAP_OFF (2 * FB_BYTES)
+
+/* ------------------------------------------------------------------------------------------------ globals */
+static volatile int exit_requested;
+static int debug_flags;
+static char own_dir[256] = "ms0:/PSP/GAME/RENPY", game_dir[256], return_path[256];
+static unsigned int __attribute__((aligned(64))) gu_list[128 * 1024];
+static PspurpFlip flip;
+
+static unsigned now_ms(void) { return (unsigned)(sceKernelGetSystemTimeWide() / 1000); }
+static unsigned now_us(void) { return sceKernelGetSystemTimeLow(); }
+
+static void leave(const char *reason) __attribute__((noreturn));
+static void fatal(const char *msg) __attribute__((noreturn));
+
+/* ------------------------------------------------------------------------------------------------ script data */
+enum { OP_SAY = 1, OP_SHOW, OP_SCENE, OP_HIDE, OP_WITH, OP_PLAY, OP_STOP, OP_PAUSE, OP_MENU, OP_JUMP, OP_CALL, OP_RETURN,
+       OP_JMPF, OP_SET, OP_QUEUE, OP_NOP, OP_MOVIE, OP_NVLCLEAR, OP_CAMERA, OP_SCREEN = 64 /* screen.c */ };
+enum { E_END, E_INT, E_VAR, E_STR, E_BIN, E_NOT, E_NEG, E_RAND, E_CHOICE, E_LIST, E_DICT, E_IN, E_LEN, E_INDEX, E_APPEND, E_REMOVE, E_CLEAR, E_SETITEM, E_ADD };
+typedef struct { int path; short ox, oy, w, h; unsigned short ow, oh; unsigned char kind, fmt; unsigned color; } FileRec;
+typedef struct { int attr, group, file; unsigned char dflt; } Ent;
+typedef struct { int name, layered, n; Ent *e; } Tag;
+typedef struct { short x, xa, y, ya, zoom, alpha; } Place;
+typedef struct { int name; unsigned color; int image; unsigned char nvl, centered; } Char;
+
+static int scr_w, scr_h, mm_bg, mm_music, start_pc, game_name;
+static int nstr; static char **str;
+static int nfile; static FileRec *files;
+static int ntag; static Tag *tags;
+static int nplace; static Place *places;
+static int nchar; static Char *chars;
+static int nvar; static int *var_name, *var_init, *vars; static unsigned char *var_str, *var_str_init;
+static int nlabel; static int *label_name, *label_pc;
+static int nexpr; static int *exprs;
+static int ncode; static int *code;
+static unsigned script_bytes;
+/* MOVI section (script.bin v2): movies (file kind 5, PSMF + poster still + audio) and frame loops (kind 6) */
+typedef struct { int fid; unsigned char kind, flags; short pad; int first, n, ticks, audio; } MovieRec;
+static int nmovie; static MovieRec *movies; static signed char *movie_of_file;   /* file -> movie index (-1) */
+/* ATL1 section: animated transforms (see convert.py atl_compile); Shown.place < -1 = program at -2 - place */
+static int natl; static int *atl_words;
+static int ngui; static int *gui_key, *gui_val;
+/* SAYL: per character say look: what font, colour (ABGR, 0 = default), text align (permil, -1), x, y (-99999 = default), width, who font */
+typedef struct { int font; unsigned color; int align, x, y, w, who_font; } SayRow;
+/* SIDE: per character side image tag (-1 none) and image name; side_attr: its last say attributes */
+static int nside; static int (*side)[2]; static char (*side_attr)[64];
+static int nsayl; static SayRow *sayl;
+static int nfvar; static int (*fvar)[3];          /* FVAR: font -> its Small / Large variant */
+static int *var_list;                    /* variable -> its list pool entry (-1 none) */
+static int nlinit; static unsigned char *linit_kind; static int *linit_n; static int **linit_v; static unsigned char **linit_f;
+void var_list_reset(int var);
+typedef struct { int font, w, align; float x, y; unsigned color; } SayCol;
+static SayCol say_col(int c, int by);
+static const SayRow *say_row(int c) { return c >= 0 && c < nsayl ? &sayl[c] : NULL; }   /* GUI1 section: the game's GUI (skin.c) */
+/* TXST section: text outlines; row 0 = the game's say styles, row 1 + c = character c (size 255 = inherit) */
+typedef struct { unsigned char what, who; unsigned what_col, who_col; } TxOutline;
+static int ntxst; static TxOutline *txst;
+static int movie_idx(int f) { return f >= 0 && f < nfile && movie_of_file && movie_of_file[f] >= 0 ? movie_of_file[f] : -1; }
+static int gx = 0, gy = 1, gw = SCR_W, gh = SCR_H - 2;    /* game area on screen: scaled to fit, centred (pillar/letterbox) */
+
+/* data.pak (RPK1): all game data in one file; a path "@<offset> <size> <pak path>" names a member */
+static char pak_file[300]; static int npak; static char **pak_name; static unsigned *pak_off, *pak_size;
+static void pak_open(void) {
+	snprintf(pak_file, sizeof pak_file, "%s/data.pak", game_dir);
+	SceUID f = sceIoOpen(pak_file, PSP_O_RDONLY, 0);
+	if (f < 0) { pak_file[0] = 0; return; }
+	unsigned h[4];
+	if (sceIoRead(f, h, 12) != 12 || (memcmp(h, "RPK1", 4) && memcmp(h, "RPK2", 4))) { sceIoClose(f); pak_file[0] = 0; return; }
+	if (!memcmp(h, "RPK2", 4) && sceIoRead(f, &h[3], 4) != 4) { sceIoClose(f); pak_file[0] = 0; return; }   /* RPK2: + format version */
+	char *idx = malloc(h[2]);
+	if (!idx || sceIoRead(f, idx, h[2]) != (int)h[2]) { free(idx); sceIoClose(f); pak_file[0] = 0; return; }
+	sceIoClose(f);
+	npak = h[1]; pak_name = malloc(npak * sizeof(char *)); pak_off = malloc(npak * 4); pak_size = malloc(npak * 4);
+	char *p = idx;
+	for (int i = 0; i < npak; i++) {        /* names stay in idx; the length field becomes the terminator slot */
+		unsigned short l; memcpy(&l, p, 2); char *nm = p + 2;
+		memcpy(&pak_off[i], nm + l, 4); memcpy(&pak_size[i], nm + l + 4, 4);
+		memmove(p, nm, l); p[l] = 0; pak_name[i] = p; p = nm + l + 8;
+	}
+}
+static int pak_find(const char *rel) {                /* names are sorted (script.bin, font.bin first) */
+	for (int i = 0; i < 2 && i < npak; i++) if (!strcmp(pak_name[i], rel)) return i;
+	int lo = 2, hi = npak - 1;
+	while (lo <= hi) { int m = (lo + hi) / 2, c = strcmp(pak_name[m], rel); if (!c) return m; if (c < 0) lo = m + 1; else hi = m - 1; }
+	return -1;
+}
+static void data_path(const char *rel, char *out, int n) {
+	int i = pak_file[0] ? pak_find(rel) : -1;
+	if (i >= 0) snprintf(out, n, "@%u %u %s", pak_off[i], pak_size[i], pak_file);
+	else snprintf(out, n, "%s/%s", game_dir, rel);
+}
+/* data.pak stays open: one fd for the main thread, one for the loader thread (fd positions are per fd) */
+static SceUID pak_fd_main = -1, pak_fd_loader = -1;
+static unsigned io_reads, io_bytes, io_us;
+/* reads a whole file / pak member into memory (one seek, large reads) */
+static unsigned char *vread(const char *path, int *len, SceUID *pfd) {
+	unsigned off = 0, sz = 0; char real[300]; SceUID f; int own = 1;
+	unsigned t0 = sceKernelGetSystemTimeLow();
+	if (path[0] == '@') {
+		if (sscanf(path + 1, "%u %u %299[^\n]", &off, &sz, real) != 3) return NULL;
+		if (*pfd < 0) *pfd = sceIoOpen(real, PSP_O_RDONLY, 0);
+		f = *pfd; own = 0;
+		if (f < 0) return NULL;
+		sceIoLseek32(f, off, PSP_SEEK_SET);
+	} else {
+		f = sceIoOpen(path, PSP_O_RDONLY, 0);
+		if (f < 0) return NULL;
+		sz = sceIoLseek32(f, 0, PSP_SEEK_END); sceIoLseek32(f, 0, PSP_SEEK_SET);
+	}
+	unsigned char *b = malloc(sz + 1);
+	int got = 0, retried = 0;
+again:
+	while (b && got < (int)sz) {        /* 256 KB pieces: the audio threads get reads in between */
+		int want = sz - got > 262144 ? 262144 : sz - got, r = sceIoRead(f, b + got, want);
+		if (r <= 0) break;
+		got += r;
+	}
+	if (b && got != (int)sz && !own && !retried) {    /* the pak fd went stale (sleep/resume): reopen once */
+		sceIoClose(*pfd); *pfd = f = sceIoOpen(real, PSP_O_RDONLY, 0); retried = 1; got = 0;
+		if (f >= 0) { sceIoLseek32(f, off, PSP_SEEK_SET); goto again; }
+	}
+	if (own) sceIoClose(f);
+	if (!b || got != (int)sz) { free(b); return NULL; }
+	b[sz] = 0; if (len) *len = sz;
+	io_reads++; io_bytes += sz; io_us += sceKernelGetSystemTimeLow() - t0;
+	return b;
+}
+/* opens a plain path or a pak member, positioned at its start */
+static SceUID vopen(const char *path, int *size) {
+	if (path[0] == '@') {
+		unsigned off, sz; char real[300];
+		if (sscanf(path + 1, "%u %u %299[^\n]", &off, &sz, real) != 3) return -1;
+		SceUID f = sceIoOpen(real, PSP_O_RDONLY, 0);
+		if (f >= 0) sceIoLseek32(f, off, PSP_SEEK_SET);
+		if (size) *size = sz;
+		return f;
+	}
+	SceUID f = sceIoOpen(path, PSP_O_RDONLY, 0);
+	if (f >= 0 && size) { *size = sceIoLseek32(f, 0, PSP_SEEK_END); sceIoLseek32(f, 0, PSP_SEEK_SET); }
+	return f;
+}
+static unsigned char *slurp(const char *path, int *len) {
+	if (path[0] == '@') return vread(path, len, &pak_fd_main);
+	int n;
+	SceUID f = vopen(path, &n);
+	if (f < 0) return NULL;
+	unsigned char *b = malloc(n + 1);
+	if (!b) { sceIoClose(f); return NULL; }
+	int r = sceIoRead(f, b, n); sceIoClose(f);
+	if (r != n) { free(b); return NULL; }
+	b[n] = 0; if (len) *len = n;
+	return b;
+}
+
+#define RD(T) ({ T v_; memcpy(&v_, p, sizeof(T)); p += sizeof(T); v_; })
+static void load_script(void) {
+	char path[320]; int len;
+	data_path("script.bin", path, sizeof path);
+	unsigned char *b = slurp(path, &len), *p = b;
+	if (!b) fatal("script.bin not found in the game folder (run proto/convert.py)");
+	script_bytes = len;
+	if (memcmp(p, "RVN1", 4)) fatal("script.bin: bad magic");
+	p += 4; RD(unsigned); scr_w = RD(unsigned short); scr_h = RD(unsigned short); mm_bg = RD(int); mm_music = RD(int);
+	start_pc = RD(int); game_name = RD(int);
+	nstr = RD(unsigned); unsigned sbl = RD(unsigned);
+	str = malloc((nstr + 1) * sizeof(char *)); char *sb = malloc(sbl + nstr + 1);
+	for (int i = 0; i < nstr; i++) { int l = RD(unsigned short); memcpy(sb, p, l); sb[l] = 0; str[i] = sb; sb += l + 1; p += l; }
+	str[nstr] = sb; *sb = 0;   /* "": target of every out-of-range string id (validated below) */
+	nfile = RD(unsigned); files = calloc(nfile, sizeof(FileRec));
+	for (int i = 0; i < nfile; i++) {
+		FileRec *f = &files[i]; f->path = RD(unsigned short); f->ox = RD(short); f->oy = RD(short); f->w = RD(short); f->h = RD(short);
+		f->ow = RD(unsigned short); f->oh = RD(unsigned short); f->kind = RD(unsigned char); f->fmt = RD(unsigned char);
+	}
+	RD(unsigned); for (int i = 0; i < nfile; i++) files[i].color = RD(unsigned);
+	ntag = RD(unsigned); tags = calloc(ntag, sizeof(Tag));
+	for (int i = 0; i < ntag; i++) {
+		tags[i].name = RD(int); tags[i].layered = RD(unsigned char); tags[i].n = RD(unsigned char);
+		tags[i].e = calloc(tags[i].n + 1, sizeof(Ent));
+		for (int j = 0; j < tags[i].n; j++) { Ent *e = &tags[i].e[j]; e->attr = RD(int); e->group = RD(int); e->file = RD(int); e->dflt = RD(unsigned char); }
+	}
+	nplace = RD(unsigned); places = malloc(nplace * sizeof(Place) + 1); memcpy(places, p, nplace * sizeof(Place)); p += nplace * sizeof(Place);
+	nchar = RD(unsigned); chars = calloc(nchar + 1, sizeof(Char));
+	for (int i = 0; i < nchar; i++) { chars[i].name = RD(int); chars[i].color = RD(unsigned); chars[i].image = RD(int); chars[i].nvl = RD(unsigned char); chars[i].centered = RD(unsigned char); }
+	nvar = RD(unsigned); var_name = malloc(nvar * 4 + 4); var_init = malloc(nvar * 4 + 4); vars = malloc(nvar * 4 + 4);
+	var_str = calloc(nvar + 1, 1); var_str_init = calloc(nvar + 1, 1);
+	for (int i = 0; i < nvar; i++) { var_name[i] = RD(int); var_str_init[i] = var_str[i] = RD(unsigned char); var_init[i] = RD(int); vars[i] = var_init[i]; }
+	nlabel = RD(unsigned); label_name = malloc(nlabel * 4 + 4); label_pc = malloc(nlabel * 4 + 4);
+	for (int i = 0; i < nlabel; i++) { label_name[i] = RD(int); label_pc[i] = RD(int); }
+	nexpr = RD(unsigned); exprs = malloc(nexpr * 4 + 4); memcpy(exprs, p, nexpr * 4); p += nexpr * 4;
+	ncode = RD(unsigned); code = malloc(ncode * 4 + 4); memcpy(code, p, ncode * 4); p += ncode * 4;
+	while (p + 8 <= b + len) {             /* v2 trailing sections */
+		char tag[4]; memcpy(tag, p, 4); p += 4; unsigned cnt = RD(unsigned);
+		if (!memcmp(tag, "MOVI", 4) && p + cnt * sizeof(MovieRec) <= b + len) {
+			nmovie = cnt; movies = malloc(cnt * sizeof(MovieRec) + 1); memcpy(movies, p, cnt * sizeof(MovieRec)); p += cnt * sizeof(MovieRec);
+		} else if (!memcmp(tag, "FVAR", 4) && p + cnt * 12 <= b + len) {   /* text size variants: font, small, large */
+			nfvar = cnt; fvar = malloc(cnt * 12 + 12); memcpy(fvar, p, cnt * 12); p += cnt * 12;
+		} else if (!memcmp(tag, "LST1", 4)) {        /* initial values of list/dict variables */
+			nlinit = cnt; linit_kind = calloc(cnt + 1, 1); linit_n = calloc(cnt + 1, 4); linit_v = calloc(cnt + 1, sizeof(int *)); linit_f = calloc(cnt + 1, sizeof(char *));
+			for (unsigned i = 0; i < cnt && p + 5 <= b + len; i++) {
+				linit_kind[i] = RD(unsigned char); unsigned k = RD(unsigned);
+				if (p + k * 5 > b + len) { nlinit = i; break; }
+				linit_n[i] = k; linit_v[i] = malloc(k * 4 + 4); linit_f[i] = malloc(k + 1);
+				for (unsigned j = 0; j < k; j++) { linit_f[i][j] = RD(unsigned char); linit_v[i][j] = RD(int); }
+			}
+		} else if (!memcmp(tag, "SIDE", 4) && p + cnt * 8 <= b + len) {
+			nside = cnt; side = malloc(cnt * 8 + 8); memcpy(side, p, cnt * 8); p += cnt * 8;
+			side_attr = calloc(cnt + 1, sizeof *side_attr);
+		} else if (!memcmp(tag, "SAYL", 4) && p + cnt * 28 <= b + len) {
+			nsayl = cnt; sayl = malloc(cnt * sizeof(SayRow) + 1); memcpy(sayl, p, cnt * sizeof(SayRow)); p += cnt * sizeof(SayRow);
+		} else if (!memcmp(tag, "GUI1", 4) && p + cnt * 8 <= b + len) {
+			ngui = cnt; gui_key = malloc(cnt * 4 + 4); gui_val = malloc(cnt * 4 + 4);
+			for (unsigned i = 0; i < cnt; i++) { gui_key[i] = RD(int); gui_val[i] = RD(int); if ((unsigned)gui_key[i] >= (unsigned)nstr) gui_key[i] = nstr; }
+		} else if (!memcmp(tag, "ATL1", 4) && p + cnt * 4 <= b + len) {
+			natl = cnt; atl_words = malloc(cnt * 4 + 4); memcpy(atl_words, p, cnt * 4); p += cnt * 4;
+		} else if (!memcmp(tag, "TXST", 4) && p + cnt * 10 <= b + len) {
+			txst = malloc(cnt * sizeof(TxOutline) + 1); ntxst = cnt;
+			for (unsigned i = 0; i < cnt; i++) { txst[i].what = RD(unsigned char); txst[i].what_col = RD(unsigned); txst[i].who = RD(unsigned char); txst[i].who_col = RD(unsigned); }
+		} else break;                        /* unknown section: stop (newer converter) */
+	}
+	var_list = malloc(nvar * 4 + 4); for (int i = 0; i < nvar; i++) var_list[i] = -1;
+	for (int i = 0; i < nvar; i++) if (var_str_init[i] >= 2) var_list_reset(i);
+	movie_of_file = malloc(nfile + 1); memset(movie_of_file, -1, nfile + 1);
+	for (int i = 0; i < nmovie && i < 127; i++)
+		if (movies[i].fid >= 0 && movies[i].fid < nfile && movies[i].first >= 0 && movies[i].first + (movies[i].kind == 6 ? movies[i].n : 1) <= nfile) movie_of_file[movies[i].fid] = i;
+	free(b);
+	/* validate every string id the tables hold (a bad id would dereference string bytes as a pointer) */
+	unsigned bad = 0;
+#define SID(x) do { if ((unsigned)(x) >= (unsigned)nstr && (x) != -1) { (x) = nstr; bad++; } } while (0)
+	for (int i = 0; i < nfile; i++) { int v = files[i].path; SID(v); files[i].path = v; }
+	for (int i = 0; i < ntag; i++) { SID(tags[i].name); for (int j = 0; j < tags[i].n; j++) SID(tags[i].e[j].attr); }
+	for (int i = 0; i < nchar; i++) SID(chars[i].name);
+	for (int i = 0; i < nvar; i++) SID(var_name[i]);
+	for (int i = 0; i < nlabel; i++) SID(label_name[i]);
+	SID(game_name);
+	if (bad) lr_printf("warn", "script.bin: %u out-of-range string ids (old converter?)", bad);
+	{	/* same fit as convert.py geom(): min(480/w, 272/h), centred */
+		float sc = (float)SCR_W / scr_w < (float)SCR_H / scr_h ? (float)SCR_W / scr_w : (float)SCR_H / scr_h;
+		gw = (int)(scr_w * sc + 0.5f); gh = (int)(scr_h * sc + 0.5f); gx = (SCR_W - gw) / 2; gy = (SCR_H - gh) / 2;
+	}
+}
+
+/* ------------------------------------------------------------------------------------------------ memory stats */
+static unsigned heap_peak, tex_bytes, tex_peak, tex_budget;
+static void mem_sample(void) {
+	struct mallinfo mi = mallinfo();
+	if ((unsigned)mi.uordblks > heap_peak) heap_peak = mi.uordblks;
+	if (tex_bytes > tex_peak) tex_peak = tex_bytes;
+}
+
+/* ------------------------------------------------------------------------------------------------ textures (LRU cache) */
+/* A texture = one converted image: up to 512x512 tiles (RTX2), 16-bit, each tile its own GE texture. */
+typedef struct { void *px; short x, y, w, h, stride; } Tile;
+typedef struct { int file; int w, h, fmt, extra, bytes, ntiles; Tile *tl; unsigned used; } Tex;
+#define MAXTEX 128
+static Tex texs[MAXTEX]; static int ntex;
+static unsigned frame_no, tex_loads, tex_load_us_total, tex_load_us_max, tex_evictions, tex_over_budget, preloads;
+
+static void free_tex(Tex *t) { for (int i = 0; i < t->ntiles; i++) free(t->tl[i].px); free(t->tl); t->tl = NULL; t->ntiles = 0; }
+
+/* -2 = out of memory (caller may evict and retry), -1 = bad file. The whole member is read at once (pfd: the
+ * calling thread's pak fd), then its tiles are inflated from memory. */
+static int read_tex_fd(const char *path, Tex *t, SceUID *pfd) {
+	int len; unsigned char *m = vread(path, &len, pfd);
+	if (!m) return -1;
+	unsigned char *h = m;
+	if (len < 24 || memcmp(h, "RTX2", 4)) { free(m); return -1; }
+	unsigned short fmt, w, hh, nt; unsigned extra;
+	memcpy(&fmt, h + 4, 2); memcpy(&w, h + 6, 2); memcpy(&hh, h + 8, 2); memcpy(&extra, h + 18, 4); memcpy(&nt, h + 22, 2);
+	if (nt == 0 || nt > 64 || 24 + nt * 14 > len) { free(m); return -1; }
+	unsigned char *th = h + 24, *z = th + nt * 14;
+	Tile *tl = calloc(nt, sizeof(Tile));
+	if (!tl) { free(m); return -2; }
+	int bytes = 0, r = 0;
+	for (int i = 0; i < nt && r == 0; i++) {
+		unsigned short v[5]; unsigned zl;
+		memcpy(v, th + i * 14, 10); memcpy(&zl, th + i * 14 + 10, 4);
+		tl[i].x = v[0]; tl[i].y = v[1]; tl[i].w = v[2]; tl[i].h = v[3]; tl[i].stride = v[4];
+		if (z + zl > m + len) { r = -1; break; }
+		uLongf outlen = (uLongf)v[4] * v[3] * 2;
+		tl[i].px = memalign(16, outlen + 1024);   /* slack: a row is fetched as a power-of-two width */
+		if (!tl[i].px) { r = -2; break; }
+		if (uncompress(tl[i].px, &outlen, z, zl) != Z_OK) { r = -1; break; }
+		z += zl;
+		sceKernelDcacheWritebackRange(tl[i].px, outlen);
+		bytes += outlen;
+	}
+	free(m);
+	t->tl = tl; t->ntiles = nt;
+	if (r < 0) { for (int i = 0; i < nt; i++) free(tl[i].px); free(tl); t->tl = NULL; t->ntiles = 0; return r; }
+	t->w = w; t->h = hh; t->fmt = fmt; t->extra = extra ? extra : 1000; t->bytes = bytes;
+	return 0;
+}
+static int read_tex(const char *path, Tex *t) { return read_tex_fd(path, t, &pak_fd_main); }
+
+/* evicts the least recently used texture not drawn since frame `older_than` (0 = any not drawn this frame) */
+static int evict_one(unsigned older_than) {
+	int best = -1;
+	for (int i = 0; i < ntex; i++)
+		if (texs[i].used != frame_no && (!older_than || texs[i].used < older_than) && (best < 0 || texs[i].used < texs[best].used)) best = i;
+	if (best < 0) return 0;
+	free_tex(&texs[best]); tex_bytes -= texs[best].bytes; tex_evictions++;
+	texs[best] = texs[--ntex];
+	return 1;
+}
+
+static Tex *find_tex(int file) { for (int i = 0; i < ntex; i++) if (texs[i].file == file) return &texs[i]; return NULL; }
+static unsigned tex_need(int file) {
+	FileRec *fr = &files[file];
+	return (unsigned)((fr->w + 7) & ~7) * fr->h * 2;
+}
+
+/* loads a texture; preload = only if it fits the budget without evicting anything drawn in the last ~5 s */
+static Tex *load_tex(int file, int preload) {
+	FileRec *fr = &files[file];
+	unsigned need = tex_need(file);
+	unsigned old = frame_no > 300 ? frame_no - 300 : 1;
+	while (tex_bytes + need > tex_budget || ntex >= MAXTEX)
+		if (!evict_one(preload ? old : 0)) break;
+	if (tex_bytes + need > tex_budget || ntex >= MAXTEX) {
+		if (preload) return NULL;
+		tex_over_budget++;                      /* one frame needs more than the budget: allowed, logged */
+	}
+	char path[320]; data_path(str[fr->path], path, sizeof path);
+	Tex t; memset(&t, 0, sizeof t);
+	unsigned t0 = now_us();
+	int r = read_tex(path, &t);
+	while (r == -2 && evict_one(0)) r = read_tex(path, &t);
+	if (r < 0 || ntex >= MAXTEX) { static unsigned warned; if (warned++ < 4) lr_printf("warn", "texture %s failed (%d)", path, r); return NULL; }
+	unsigned dt = now_us() - t0;
+	tex_loads++; tex_load_us_total += dt; if (dt > tex_load_us_max) tex_load_us_max = dt;
+	if (preload) preloads++;
+	if (tex_loads <= 6) lr_printf("texload", "%s %dx%d tiles=%d fmt=%d %u us%s", str[fr->path], t.w, t.h, t.ntiles, t.fmt, dt, preload ? " (preload)" : "");
+	t.file = file; t.used = preload ? frame_no - 1 : frame_no;
+	texs[ntex] = t; tex_bytes += t.bytes; mem_sample();
+	return &texs[ntex++];
+}
+
+/* ---- background loader: preloads the textures coming SHOW statements need, in a thread below the main thread
+ * (and far below the audio threads) with its own pak fd; the main thread adopts finished textures between frames */
+#define LQN 4
+static volatile int lq_file[LQN], lq_state[LQN];     /* state: 0 free, 1 requested, 2 loaded, 3 failed */
+static Tex lq_tex[LQN]; static SceUID lq_sema = -1; static volatile int lq_quit; static unsigned lq_us_max, lq_loads;
+static int loader_main(SceSize a, void *b) {
+	(void)a; (void)b;
+	while (!lq_quit) {
+		sceKernelWaitSema(lq_sema, 1, NULL);
+		for (int i = 0; i < LQN && !lq_quit; i++) {
+			if (lq_state[i] != 1) continue;
+			char path[320]; data_path(str[files[lq_file[i]].path], path, sizeof path);
+			Tex t; memset(&t, 0, sizeof t);
+			unsigned t0 = sceKernelGetSystemTimeLow();
+			int r = read_tex_fd(path, &t, &pak_fd_loader);
+			unsigned dt = sceKernelGetSystemTimeLow() - t0; if (dt > lq_us_max) lq_us_max = dt;
+			lq_tex[i] = t; __asm__ volatile("" ::: "memory"); lq_state[i] = r == 0 ? 2 : 3;
+		}
+	}
+	return 0;
+}
+static void loader_start(void) {
+	for (int i = 0; i < LQN; i++) lq_state[i] = 0;
+	lq_sema = sceKernelCreateSema("vn loader", 0, 0, 64, NULL);
+	SceUID th = sceKernelCreateThread("vn loader", loader_main, 0x30, 0x8000, PSP_THREAD_ATTR_USER, NULL);
+	if (lq_sema < 0 || th < 0 || sceKernelStartThread(th, 0, NULL) < 0) { lr_line("warn", "loader thread not started"); lq_sema = -1; }
+}
+static int loader_busy(int file) { for (int i = 0; i < LQN; i++) if (lq_state[i] && lq_file[i] == file) return i; return -1; }
+static void loader_collect(void) {       /* adopt finished preloads when they fit the budget without evicting recent ones */
+	for (int i = 0; i < LQN; i++) {
+		if (lq_state[i] == 3) { lq_state[i] = 0; continue; }
+		if (lq_state[i] != 2) continue;
+		__asm__ volatile("" ::: "memory");
+		Tex t = lq_tex[i];
+		unsigned old = frame_no > 300 ? frame_no - 300 : 1;
+		while (tex_bytes + t.bytes > tex_budget || ntex >= MAXTEX) if (!evict_one(old)) break;
+		if (tex_bytes + t.bytes > tex_budget || ntex >= MAXTEX || find_tex(lq_file[i])) free_tex(&t);
+		else {
+			t.file = lq_file[i]; t.used = frame_no - 1; texs[ntex++] = t; tex_bytes += t.bytes; preloads++; lq_loads++; mem_sample();
+			if (lq_loads <= 3) lr_printf("texload", "%s %dx%d tiles=%d (background)", str[files[t.file].path], t.w, t.h, t.ntiles);
+		}
+		lq_state[i] = 0;
+	}
+}
+static int loader_request(int file) {
+	if (lq_sema < 0 || find_tex(file) || loader_busy(file) >= 0) return 0;
+	if (tex_bytes + tex_need(file) > tex_budget) return 0;
+	for (int i = 0; i < LQN; i++) if (!lq_state[i]) { lq_file[i] = file; lq_state[i] = 1; sceKernelSignalSema(lq_sema, 1); return 1; }
+	return 0;
+}
+
+static Tex *get_tex(int file) {
+	Tex *t = find_tex(file);
+	if (t) { t->used = frame_no; return t; }
+	int q = loader_busy(file);
+	if (q >= 0) {                        /* being preloaded: wait for it rather than reading it twice */
+		for (int k = 0; k < 400 && lq_state[q] == 1; k++) sceKernelDelayThread(1000);
+		loader_collect();
+		if ((t = find_tex(file))) { t->used = frame_no; return t; }
+	}
+	return load_tex(file, 0);
+}
+
+/* ------------------------------------------------------------------------------------------------ drawing */
+typedef struct { float u, v; unsigned c; float x, y, z; } TV;
+typedef struct { unsigned c; float x, y, z; } CV;
+#define TVT (GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D)
+#define CVT (GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D)
+static int p2(int v) { int r = 1; while (r < v) r <<= 1; return r; }
+
+static void fill_rect(float x, float y, float w, float h, unsigned abgr) {
+	if (debug_flags & 64) return;
+	sceGuDisable(GU_TEXTURE_2D);
+	CV *v = sceGuGetMemory(2 * sizeof(CV));
+	v[0].c = v[1].c = abgr; v[0].x = x; v[0].y = y; v[1].x = x + w; v[1].y = y + h; v[0].z = v[1].z = 0;
+	sceGuDrawArray(GU_SPRITES, CVT, 2, 0, v);
+	sceGuEnable(GU_TEXTURE_2D);
+}
+
+/* textured quad in 64-texel strips (GE texture cache friendly) and power-of-two row bands (the declared
+ * texture never reaches past the pixel buffer: PPSSPP decodes the whole declared size) */
+static int blit_flip;   /* mirror the next blits horizontally (negative xzoom) */
+static int blit_vflip, blit_vflip_next;   /* mirror vertically (negative yzoom) */
+static float blit_rot, blit_cx, blit_cy;  /* rotation (radians) about (blit_cx, blit_cy): drawn as triangles */
+static int blit_rgb;    /* ignore the texture's alpha (decoded movie pictures carry alpha 0) */
+static void blit(void *px, int fmt, int tw, int th, int stride, float x, float y, float w, float h, unsigned color, int linear) {
+	if (debug_flags & 4) return;
+	int bpp = fmt == GU_PSM_8888 ? 4 : 2, pw = p2(tw) > 512 ? 512 : p2(tw);
+	sceGuTexMode(fmt, 0, 0, 0);
+	sceGuTexFunc(GU_TFX_MODULATE, blit_rgb ? GU_TCC_RGB : GU_TCC_RGBA);
+	sceGuTexFilter(linear ? GU_LINEAR : GU_NEAREST, linear ? GU_LINEAR : GU_NEAREST);
+	sceGuTexWrap(GU_CLAMP, GU_CLAMP);
+	float sx = w / tw, sy = h / th, cs = cosf(blit_rot), sn = sinf(blit_rot);
+	for (int row = 0; row < th;) {
+		int bh = 1; while (bh * 2 <= th - row && bh * 2 <= 512) bh *= 2;
+		sceGuTexImage(0, pw, bh, stride, (char *)px + row * stride * bpp);
+		sceGuTexFlush();
+		float y0 = y + row * sy, y1 = y + (row + bh) * sy, v0 = 0, v1 = bh;
+		if (blit_vflip) { y0 = y + h - (row + bh) * sy; y1 = y + h - row * sy; v0 = bh; v1 = 0; }
+		for (int u0 = 0; u0 < tw; u0 += 64) {
+			int u1 = u0 + 64 > tw ? tw : u0 + 64;
+			float x0 = x + u0 * sx, x1 = x + u1 * sx, U0 = u0, U1 = u1;
+			if (blit_flip) { x0 = x + w - u1 * sx; x1 = x + w - u0 * sx; U0 = u1; U1 = u0; }
+			if (blit_rot != 0) {
+				TV *v = sceGuGetMemory(6 * sizeof(TV));
+				float cx[4] = { x0, x1, x0, x1 }, cy[4] = { y0, y0, y1, y1 }, cu[4] = { U0, U1, U0, U1 }, cv[4] = { v0, v0, v1, v1 };
+				static const int order[6] = { 0, 1, 2, 1, 3, 2 };
+				for (int k = 0; k < 6; k++) {
+					int c = order[k]; float dx = cx[c] - blit_cx, dy = cy[c] - blit_cy;
+					v[k].u = cu[c]; v[k].v = cv[c]; v[k].c = color; v[k].z = 0;
+					v[k].x = blit_cx + dx * cs - dy * sn; v[k].y = blit_cy + dx * sn + dy * cs;
+				}
+				sceGuDrawArray(GU_TRIANGLES, TVT, 6, 0, v);
+				continue;
+			}
+			TV *v = sceGuGetMemory(2 * sizeof(TV));
+			v[0].u = U0; v[0].v = v0; v[1].u = U1; v[1].v = v1;
+			v[0].x = x0; v[1].x = x1; v[0].y = y0; v[1].y = y1;
+			v[0].c = v[1].c = color; v[0].z = v[1].z = 0;
+			sceGuDrawArray(GU_SPRITES, TVT, 2, 0, v);
+		}
+		row += bh;
+	}
+}
+
+/* ---- font */
+typedef struct { unsigned cp; unsigned short x, y; unsigned char w, h; signed char xo, yo; unsigned char adv; } Glyph;
+typedef struct { int size, lineh, asc, n; Glyph *g; } Font;
+static Font fonts[12];
+static unsigned char *atlas; static int atlas_w, atlas_h;
+static unsigned int __attribute__((aligned(16))) clut[256];
+
+static void load_font(void) {
+	char path[320]; int len;
+	data_path("font.bin", path, sizeof path);
+	unsigned char *b = slurp(path, &len), *p = b;
+	if (!b || memcmp(b, "RFN1", 4)) fatal("font.bin missing or bad");
+	p += 4; atlas_w = RD(unsigned short); atlas_h = RD(unsigned short); int nf = RD(unsigned short);
+	for (int i = 0; i < nf && i < 12; i++) {
+		Font *f = &fonts[i]; f->size = RD(unsigned short); f->lineh = RD(unsigned short); f->asc = RD(unsigned short); f->n = RD(unsigned short);
+		f->g = malloc(f->n * sizeof(Glyph));
+		for (int j = 0; j < f->n; j++) {
+			Glyph *g = &f->g[j]; g->cp = RD(unsigned); g->x = RD(unsigned short); g->y = RD(unsigned short);
+			g->w = RD(unsigned char); g->h = RD(unsigned char); g->xo = RD(signed char); g->yo = RD(signed char); g->adv = RD(unsigned char);
+		}
+	}
+	unsigned zl = RD(unsigned);
+	uLongf ol = atlas_w * atlas_h;
+	atlas = memalign(16, ol);
+	if (uncompress(atlas, &ol, p, zl) != Z_OK) fatal("font atlas corrupt");
+	sceKernelDcacheWritebackRange(atlas, ol);
+	for (int i = 0; i < 256; i++) clut[i] = (unsigned)i << 24 | 0xFFFFFF;
+	sceKernelDcacheWritebackRange(clut, sizeof clut);
+	free(b);
+}
+
+static const Glyph *glyph(const Font *f, unsigned cp) {
+	int lo = 0, hi = f->n - 1;
+	while (lo <= hi) { int m = (lo + hi) / 2; if (f->g[m].cp == cp) return &f->g[m]; if (f->g[m].cp < cp) lo = m + 1; else hi = m - 1; }
+	return cp != '?' ? glyph(f, '?') : NULL;
+}
+static unsigned utf8(const char **s) {
+	const unsigned char *p = (const unsigned char *)*s; unsigned c = *p++;
+	if (c >= 0xF0) { c = (c & 7) << 18 | (p[0] & 63) << 12 | (p[1] & 63) << 6 | (p[2] & 63); p += 3; }
+	else if (c >= 0xE0) { c = (c & 15) << 12 | (p[0] & 63) << 6 | (p[1] & 63); p += 2; }
+	else if (c >= 0xC0) { c = (c & 31) << 6 | (p[0] & 63); p += 1; }
+	*s = (const char *)p; return c;
+}
+/* ---- styled text. Strings carry zero-width markup from the converter: ESC + letter [+ argument + ';']
+ * i/I italic, b/B bold, u/U underline, s/S strike, c<rrggbbaa>;/C colour, o<rrggbbaa>;/O outline colour,
+ * z<pct>;/Z size, a<pct>;/A alpha (stacks), w<ms>; wait, f fast, n no-wait, p<cps>;/P speed, q<pct>; speed x.
+ * Italic is a synthesized shear, bold a second pass 1 px to the right (as Ren'Py fakes missing font styles). */
+#define MK 27
+typedef struct { unsigned col[8], ocol[8]; short size[8], alpha[8]; unsigned char nc, no, nz, na, it, bo, un, st; } TStyle;
+static int text_outline;            /* outline width in px for the text being drawn (0 = drop shadow); set_outline() */
+static unsigned text_outline_col = 0xFF000000;
+static void ts_init(TStyle *t) { memset(t, 0, sizeof *t); }
+static unsigned mk_hex(const char *p) { unsigned v = 0; for (int i = 0; i < 8 && p[i] && p[i] != ';'; i++) v = v << 4 | (unsigned)(p[i] <= '9' ? p[i] - '0' : (p[i] | 32) - 'a' + 10); return v; }
+static unsigned rgba_to_abgr(unsigned v) { return (v >> 24) | (v >> 8 & 0xFF00) | (v << 8 & 0xFF0000) | (v << 24); }
+/* p at MK: applies one command to t (may be NULL), returns the pointer after it */
+static const char *mk_step(const char *p, TStyle *t) {
+	char c = p[1]; const char *arg = p + 2, *q = p + 2;
+	if (!c) return p + 1;
+	if (strchr("cozawpq", c)) { while (*q && *q != ';') q++; if (*q) q++; } 
+	if (!t) return q;
+	switch (c) {
+	case 'i': t->it = 1; break; case 'I': t->it = 0; break; case 'b': t->bo = 1; break; case 'B': t->bo = 0; break;
+	case 'u': t->un = 1; break; case 'U': t->un = 0; break; case 's': t->st = 1; break; case 'S': t->st = 0; break;
+	case 'c': if (t->nc < 8) t->col[t->nc++] = rgba_to_abgr(mk_hex(arg)); break;
+	case 'C': if (t->nc) t->nc--; break;
+	case 'o': if (t->no < 8) t->ocol[t->no++] = rgba_to_abgr(mk_hex(arg)); break;
+	case 'O': if (t->no) t->no--; break;
+	case 'z': if (t->nz < 8) t->size[t->nz++] = (short)atoi(arg); break;
+	case 'Z': if (t->nz) t->nz--; break;
+	case 'a': if (t->na < 8) t->alpha[t->na++] = (short)atoi(arg); break;
+	case 'A': if (t->na) t->na--; break;
+	}
+	return q;
+}
+static int ts_size(const TStyle *t) { return t->nz ? t->size[t->nz - 1] : 100; }
+static int glyph_adv(const Font *f, const Glyph *g, const TStyle *t) {
+	if (!g) return 0;
+	int sz = t ? ts_size(t) : 100, a = sz == 100 ? g->adv : g->adv * sz / 100;
+	return a + (t && t->bo ? 1 : 0);
+}
+/* style in effect at s, scanning from origin */
+static void ts_at(TStyle *t, const char *origin, const char *s) {
+	ts_init(t);
+	for (const char *q = origin; q && q < s && *q;) { if (*q == MK) q = mk_step(q, t); else q++; }
+}
+static int text_w(const Font *f, const char *s, const char *end) {
+	TStyle t; ts_init(&t); int w = 0;
+	while (*s && (!end || s < end)) {
+		if (*s == MK) { s = mk_step(s, &t); continue; }
+		w += glyph_adv(f, glyph(f, utf8(&s)), &t);
+	}
+	return w;
+}
+static void text_begin(void) {
+	sceGuClutMode(GU_PSM_8888, 0, 0xff, 0);
+	sceGuClutLoad(256 / 8, clut);
+	sceGuTexMode(GU_PSM_T8, 0, 0, 0);
+	sceGuTexImage(0, atlas_w, atlas_h, atlas_w, atlas);
+	sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGBA);
+	sceGuTexFilter(GU_NEAREST, GU_NEAREST);
+	sceGuTexFlush();
+}
+static unsigned col_alpha(unsigned c, int pct) { return pct >= 100 ? c : (c & 0xFFFFFF) | ((((c >> 24) * (unsigned)pct) / 100) << 24); }
+/* draws [s, end) of a string whose markup starts at origin (style carried across wrapped lines) */
+static void draw_line(int fi, float x, float y, const char *origin, const char *s, const char *end, unsigned color, int shadow) {
+	if (debug_flags & 2) return;
+	const Font *f = &fonts[fi];
+	int n = 0; const char *q = s;
+	while (*q && (!end || q < end)) { if (*q == MK) { q = mk_step(q, NULL); continue; } utf8(&q); n++; }
+	if (!n) return;
+	text_begin();
+	TStyle t0; ts_at(&t0, origin, s);
+	int outline = shadow ? text_outline : 0;
+	if (outline && sceGuCheckList() + n * 9 * 4 * (int)sizeof(TV) > (int)sizeof gu_list - 16384) outline = 0;   /* list nearly full: shadow only */
+	static const signed char off8[8][2] = { {-1,-1},{0,-1},{1,-1},{-1,0},{1,0},{-1,1},{0,1},{1,1} };
+	static const signed char off4[4][2] = { {-1,0},{1,0},{0,-1},{0,1} };
+	int npass = outline == 1 ? 5 : outline ? 9 : shadow ? 2 : 1;
+	float rx[64], rw[64], ry[64]; unsigned rc[64]; int nr = 0;
+	for (int pass = 0; pass < npass; pass++) {
+		int main_pass = pass == npass - 1;
+		float ox = 0, oy = 0;
+		if (!main_pass) { if (outline == 1) { ox = off4[pass][0]; oy = off4[pass][1]; } else if (outline) { ox = off8[pass][0] * outline; oy = off8[pass][1] * outline; } else ox = oy = 1; }
+		TStyle t = t0; float cx = x; int k = 0, kt = 0;
+		/* count italic glyphs for the triangle batch */
+		TV *v = sceGuGetMemory(n * 2 * 2 * sizeof(TV)), *tv = NULL; int nit = 0;
+		{ TStyle tt = t0; for (q = s; *q && (!end || q < end);) { if (*q == MK) { q = mk_step(q, &tt); continue; } utf8(&q); if (tt.it) nit++; } }
+		if (nit) tv = sceGuGetMemory(nit * 2 * 6 * sizeof(TV));
+		for (q = s; *q && (!end || q < end);) {
+			if (*q == MK) { q = mk_step(q, &t); continue; }
+			const Glyph *g = glyph(f, utf8(&q));
+			if (!g) continue;
+			int sz = ts_size(&t); float k_ = sz / 100.f;
+			unsigned col = t.nc ? (t.col[t.nc - 1] | 0) : color;
+			if (t.nc && !(col >> 24)) col |= 0xFF000000;
+			col = col_alpha(col, t.na ? t.alpha[t.na - 1] : 100);
+			if (!main_pass) { unsigned oc = outline ? (t.no ? t.ocol[t.no - 1] : text_outline_col) : 0xFF000000; col = (oc & 0xFFFFFF) | ((((oc >> 24) * (col >> 24)) / 255) << 24); }
+			if (g->w > 2) {
+				float gx = cx + g->xo * k_ + ox, gy = y + f->asc + (g->yo - f->asc) * k_ + oy, gw = g->w * k_, gh = g->h * k_;
+				for (int b = 0; b <= (t.bo ? 1 : 0); b++) {
+					if (t.it) {          /* shear: the top leans right by 0.2 of the glyph's height above the baseline */
+						float base = y + f->asc, sh = 0.2f, xt = gx + b + (base - gy) * sh, xb = gx + b + (base - gy - gh) * sh;
+						TV *w = &tv[kt]; float U0 = g->x, U1 = g->x + g->w, V0 = g->y, V1 = g->y + g->h;
+						TV qd[4] = { { U0, V0, col, xt, gy, 0 }, { U1, V0, col, xt + gw, gy, 0 }, { U0, V1, col, xb, gy + gh, 0 }, { U1, V1, col, xb + gw, gy + gh, 0 } };
+						w[0] = qd[0]; w[1] = qd[1]; w[2] = qd[2]; w[3] = qd[1]; w[4] = qd[3]; w[5] = qd[2]; kt += 6;
+					} else {
+						v[k].u = g->x; v[k].v = g->y; v[k].x = gx + b; v[k].y = gy;
+						v[k + 1].u = g->x + g->w; v[k + 1].v = g->y + g->h; v[k + 1].x = gx + b + gw; v[k + 1].y = gy + gh;
+						v[k].c = v[k + 1].c = col; v[k].z = v[k + 1].z = 0; k += 2;
+					}
+				}
+			}
+			float adv = glyph_adv(f, g, &t);
+			if (main_pass && (t.un || t.st) && nr < 64) {
+				rx[nr] = cx; rw[nr] = adv; ry[nr] = t.un ? y + f->asc + 2 : y + f->asc * 0.6f; rc[nr] = col; nr++;
+				if (t.un && t.st && nr < 64) { rx[nr] = cx; rw[nr] = adv; ry[nr] = y + f->asc * 0.6f; rc[nr] = col; nr++; }
+			}
+			cx += adv;
+		}
+		if (k) sceGuDrawArray(GU_SPRITES, TVT, k, 0, v);
+		if (kt) { sceGuTexFilter(GU_LINEAR, GU_LINEAR); sceGuDrawArray(GU_TRIANGLES, TVT, kt, 0, tv); sceGuTexFilter(GU_NEAREST, GU_NEAREST); }
+	}
+	for (int i = 0; i < nr; i++) fill_rect(rx[i], ry[i], rw[i], 1, rc[i]);
+}
+static void draw_text(int fi, float x, float y, const char *s, const char *end, unsigned color, int shadow) {
+	draw_line(fi, x, y, s, s, end, color, shadow);
+}
+
+/* word wrap: fills line starts/ends, returns line count (markup is zero-width) */
+#define MAXLINES 48
+static int wrap(int fi, const char *s, int maxw, const char **ls, const char **le) {
+	const Font *f = &fonts[fi]; int n = 0; TStyle t; ts_init(&t);
+	while (*s && n < MAXLINES) {
+		const char *p = s, *brk = NULL; int w = 0; TStyle at_brk = t, tl = t;
+		while (*p && *p != '\n') {
+			if (*p == MK) { p = mk_step(p, &tl); continue; }
+			const char *c0 = p; unsigned cp = utf8(&p); const Glyph *g = glyph(f, cp);
+			if (cp == ' ') { brk = c0; at_brk = tl; }
+			w += glyph_adv(f, g, &tl);
+			if (w > maxw) { if (brk) { p = brk; tl = at_brk; } else p = c0; break; }
+		}
+		ls[n] = s; le[n] = p; n++; t = tl;
+		s = p; while (*s == ' ') s++;
+		if (*s == '\n') s++;
+	}
+	return n;
+}
+
+/* ------------------------------------------------------------------------------------------------ scene state */
+#define MAXSHOW 16
+#define MAXATTR 8
+typedef struct { int tag, place, layer, nattr; int attr[MAXATTR]; unsigned t0; } Shown;   /* layer: draw order, master = 0; t0: shown at (ms) */
+static Shown shown[MAXSHOW], prev[MAXSHOW];
+static int nshown, nprev;
+
+static int find_shown(Shown *s, int n, int tag, int layer) { for (int i = 0; i < n; i++) if (s[i].tag == tag && s[i].layer == layer) return i; return -1; }
+static int find_tag(Shown *s, int n, int tag) { for (int i = 0; i < n; i++) if (s[i].tag == tag) return i; return -1; }
+static int has_attr(const Shown *s, int a) { for (int i = 0; i < s->nattr; i++) if (s->attr[i] == a) return 1; return 0; }
+static void del_attr(Shown *s, int a) { for (int i = 0; i < s->nattr; i++) if (s->attr[i] == a) { s->attr[i] = s->attr[--s->nattr]; i--; } }
+static unsigned misses;
+
+static void show_image(int tid, int place, int layer, int na, const int *attrs, int keep_if_hidden_only) {
+	if (tid < 0 || tid >= ntag) return;
+	Tag *t = &tags[tid];
+	int i = keep_if_hidden_only ? find_tag(shown, nshown, tid) : find_shown(shown, nshown, tid, layer);
+	if (i < 0) {
+		if (keep_if_hidden_only) return;     /* say attributes for a hidden image: ignored (no side images) */
+		if (nshown >= MAXSHOW) return;
+		i = nshown++; memset(&shown[i], 0, sizeof(Shown)); shown[i].tag = tid; shown[i].place = -1; shown[i].layer = layer; shown[i].t0 = now_ms();
+		if (t->layered) for (int j = 0; j < t->n; j++) if (t->e[j].dflt && shown[i].nattr < MAXATTR) shown[i].attr[shown[i].nattr++] = t->e[j].attr;
+		if (!t->layered) shown[i].attr[0] = -1, shown[i].nattr = 1;
+	}
+	Shown *s = &shown[i];
+	if (place != -1) { s->place = place; if (place < -1) s->t0 = now_ms(); }    /* ATL restarts when shown again */
+	if (t->layered) {
+		for (int k = 0; k < na; k++) {
+			const char *an = str[attrs[k]];
+			if (an[0] == '-') { for (int j = 0; j < t->n; j++) if (t->e[j].attr >= 0 && !strcmp(str[t->e[j].attr], an + 1)) del_attr(s, t->e[j].attr); continue; }
+			int j; for (j = 0; j < t->n; j++) if (t->e[j].attr == attrs[k]) break;
+			if (j == t->n) { misses++; continue; }
+			if (t->e[j].group >= 0) for (int m = 0; m < t->n; m++) if (t->e[m].group == t->e[j].group && m != j) del_attr(s, t->e[m].attr);
+			if (!has_attr(s, attrs[k]) && s->nattr < MAXATTR) s->attr[s->nattr++] = attrs[k];
+		}
+	} else {
+		char key[128] = ""; int kl = 0;
+		for (int k = 0; k < na; k++) kl += snprintf(key + kl, sizeof key - kl, "%s%s", k ? " " : "", str[attrs[k]]);
+		int found = -1;
+		for (int j = 0; j < t->n; j++) if (!strcmp(str[t->e[j].attr], key)) { found = j; break; }
+		if (found < 0 && na) for (int j = 0; j < t->n && found < 0; j++) {   /* partial: first entry holding every word */
+			int all = 1; for (int k = 0; k < na && all; k++) if (!strstr(str[t->e[j].attr], str[attrs[k]])) all = 0;
+			if (all) found = j;
+		}
+		if (found >= 0) s->attr[0] = found;
+		else if (s->attr[0] < 0) { s->attr[0] = 0; misses++; }
+		else if (na) misses++;
+	}
+}
+
+/* flip_w > 0: mirror inside a canvas of that width starting at x (tiles and crop offsets mirrored too) */
+/* scx/scy: scale; mirrored tiles (blit_flip / blit_vflip) are placed mirrored inside the image */
+static void draw_tex2(Tex *tx, float x, float y, float scx, float scy, unsigned color) {
+	float ex = tx->extra / 1000.f * scx, ey = tx->extra / 1000.f * scy;
+	int fmt = tx->fmt ? GU_PSM_4444 : GU_PSM_5650;
+	for (int i = 0; i < tx->ntiles; i++) {
+		Tile *t = &tx->tl[i];
+		float tx0 = blit_flip ? x + (tx->w - t->x - t->w) * ex : x + t->x * ex;
+		float ty0 = blit_vflip ? y + (tx->h - t->y - t->h) * ey : y + t->y * ey;
+		blit(t->px, fmt, t->w, t->h, t->stride, tx0, ty0, t->w * ex, t->h * ey, color, 1);
+	}
+}
+static void draw_tex(Tex *tx, float x, float y, float sc, unsigned color) { draw_tex2(tx, x, y, sc, sc, color); }
+
+/* ---- movies: one sceMpeg decoder (vn_movie.c); the file drawn this frame is the one that plays */
+static int movie_want = -1, movie_active = -1, movie_idle, movie_clip, movie_gen;
+static void blit_frame(void *px, int w, int h, int stride, float x, float y, float dw, float dh, unsigned color) {
+	blit_rgb = 1; blit(px, GU_PSM_8888, w, h, stride, x, y, dw, dh, color, 1); blit_rgb = 0;
+}
+/* draws the current picture of movie/anim file f in the logical box (x, y, w*zoom...); 0 = nothing to draw */
+static int draw_movie_file(int f, float x, float y, float zoom, unsigned color, unsigned t0) {
+	int mi = movie_idx(f); if (mi < 0) return 0;
+	MovieRec *m = &movies[mi]; FileRec *fr = &files[f];
+	if (m->kind == 6) {                  /* frame loop: every frame stays resident while it is on screen */
+		unsigned el = now_ms() - t0; int k = (int)((unsigned long long)el * 90 / (m->ticks > 0 ? m->ticks : 7500));
+		k = m->flags & 1 ? k % m->n : (k >= m->n ? m->n - 1 : k);
+		for (int j = 0; j < m->n; j++) if (!find_tex(m->first + j)) { get_tex(m->first + j); break; }   /* one load per frame */
+		for (int j = 0; j < m->n; j++) { Tex *t = find_tex(m->first + j); if (t) t->used = frame_no; }
+		FileRec *ff = &files[m->first + k]; Tex *tx = find_tex(m->first + k);
+		if (!tx) { for (int j = k; j >= 0 && !tx; j--) tx = find_tex(m->first + j), ff = &files[m->first + j]; }
+		if (!tx) return 1;
+		float lx = blit_flip ? x + (fr->ow - ff->ox - ff->w * tx->extra / 1000.f) * zoom : x + ff->ox * zoom;
+		draw_tex(tx, lx, y + ff->oy * zoom, zoom, color);
+		return 1;
+	}
+	if (movie_want < 0) movie_want = f;
+	int w, h, stride; void *px = movie_active == f ? vn_movie_frame(&w, &h, &stride) : NULL;
+	if (px) { int fl = blit_flip; blit_flip = 0; blit_frame(px, w, h, stride, x, y, fr->ow * zoom, fr->oh * zoom, color); blit_flip = fl; return 1; }
+	Tex *st = get_tex(m->first);         /* poster still until the first picture (or when the decoder failed) */
+	if (st) draw_tex(st, x + files[m->first].ox * zoom, y + files[m->first].oy * zoom, zoom, color);
+	return 1;
+}
+static void sound_play(int ch, int f, int loop);
+static void movie_sync(void) {         /* after a frame: start / stop the decoder to match what was drawn */
+	vn_movie_poll();
+	if (vn_suspending || vn_resume_gen != (unsigned)movie_gen) {      /* sleep: files are invalid; restart after */
+		if (movie_active >= 0) { vn_movie_close(); if (movie_clip) vn_clip_stop(2); movie_clip = 0; movie_active = -1; }
+		if (!vn_suspending) movie_gen = vn_resume_gen;
+		movie_want = -1; return;
+	}
+	int want = movie_want; movie_want = -1;
+	if (want == movie_active) { movie_idle = 0; return; }
+	if (want < 0 && ++movie_idle < 3) return;
+	if (movie_active >= 0) { vn_movie_stop(); if (movie_clip) vn_clip_stop(2); movie_clip = 0; movie_active = -1; }
+	if (want >= 0) {
+		MovieRec *m = &movies[movie_idx(want)];
+		char path[320]; data_path(str[files[want].path], path, sizeof path);
+		movie_active = want; movie_idle = 0;
+		if (vn_movie_open(path, m->flags & 1, m->ticks) == 0 && (m->flags & 2) && m->audio >= 0 && files[m->audio].kind == 3) {
+			sound_play(2, m->audio, m->flags & 1); movie_clip = 1;
+		}
+	}
+}
+
+/* the layer entries of tag t drawn for this state (layered: always + active attributes; plain: one entry) */
+static int ent_active(const Tag *t, const Shown *s, int j) {
+	const Ent *e = &t->e[j];
+	return t->layered ? (e->attr < 0 || has_attr(s, e->attr)) : j == s->attr[0];
+}
+
+/* ---- ATL evaluation: the state at time e (ms) is computed from the start every frame (stateless) */
+enum { AP_XPOS = 1, AP_YPOS, AP_XANCHOR, AP_YANCHOR, AP_XOFF, AP_YOFF, AP_ZOOM, AP_XZOOM, AP_YZOOM, AP_ALPHA, AP_ROT, AP_N };
+typedef struct { float v[AP_N]; unsigned char rel[AP_N]; float dim[AP_N]; } AtlState;   /* dim: px of 1.0 for fractions */
+static float atl_f(int w) { union { int i; float f; } u; u.i = w; return u.f; }
+static float atl_px(const AtlState *a, int k) { return a->rel[k] ? a->v[k] * a->dim[k] : a->v[k]; }
+static void atl_put(AtlState *a, int pw, float v) { int k = pw & 255; if (k > 0 && k < AP_N) { a->v[k] = v; a->rel[k] = (pw & 256) ? 1 : 0; } }
+static float warp(int w, float t) {
+	switch (w) { case 1: return .5f - cosf(3.14159265f * t) / 2; case 2: return cosf((1 - t) * 1.5707963f); case 3: return 1 - cosf(t * 1.5707963f); }
+	return t;
+}
+/* runs words [w, w+len) at time e; returns the time it took (>= 0) or -1 when still running at e */
+static float atl_block(const int *w, int len, float e, AtlState *a, int depth) {
+	float used = 0; int i = 0;
+	if (depth > 8) return 0;
+	while (i < len) {
+		int op = w[i];
+		if (op == 0) break;
+		if (op == 1) { int n = w[i + 1]; for (int k = 0; k < n; k++) atl_put(a, w[i + 2 + 2 * k], atl_f(w[i + 3 + 2 * k])); i += 2 + 2 * n; }
+		else if (op == 2) {
+			int wp = w[i + 1], d = w[i + 2], n = w[i + 3]; const int *pv = &w[i + 4]; i += 4 + 2 * n;
+			if (e < d) {
+				float t = warp(wp, d > 0 ? e / d : 1);
+				for (int k = 0; k < n; k++) {
+					int pw = pv[2 * k], id = pw & 255; float to = atl_f(pv[2 * k + 1]);
+					if (id <= 0 || id >= AP_N) continue;
+					if (((pw & 256) ? 1 : 0) == a->rel[id]) a->v[id] += (to - a->v[id]) * t;
+					else { float from = atl_px(a, id), tpx = (pw & 256) ? to * a->dim[id] : to; a->v[id] = from + (tpx - from) * t; a->rel[id] = 0; }
+				}
+				return -1;
+			}
+			for (int k = 0; k < n; k++) atl_put(a, pv[2 * k], atl_f(pv[2 * k + 1]));
+			e -= d; used += d;
+		}
+		else if (op == 3) { int d = w[i + 1]; i += 2; if (e < d) return -1; e -= d; used += d; }
+		else if (op == 4) {
+			int count = w[i + 1]; i += 2;
+			if (used <= 0) continue;
+			float total = used + e;
+			if (count <= 0 || total < count * used) {           /* again from the block start, values carried over */
+				float ph = fmodf(total, used);
+				atl_block(w, i - 2, ph, a, depth + 1);
+				return -1;
+			}
+			e = total - count * used; used *= count;
+		}
+		else if (op == 5) { int n = w[i + 1]; float r = atl_block(&w[i + 2], n, e, a, depth + 1); i += 2 + n; if (r < 0) return -1; e -= r; used += r; }
+		else if (op == 6) {                                    /* parallel group: consecutive A_PARALLEL items */
+			float mx = 0; int blocked = 0;
+			while (i < len && w[i] == 6) { int n = w[i + 1]; float r = atl_block(&w[i + 2], n, e, a, depth + 1); i += 2 + n; if (r < 0) blocked = 1; else if (r > mx) mx = r; }
+			if (blocked) return -1;
+			e -= mx; used += mx;
+		}
+		else break;
+	}
+	return used;
+}
+static void atl_eval(int prog, unsigned t0, float img_w, float img_h, AtlState *a) {
+	memset(a, 0, sizeof *a);
+	a->v[AP_XPOS] = .5f; a->rel[AP_XPOS] = 1; a->v[AP_XANCHOR] = .5f; a->rel[AP_XANCHOR] = 1;
+	a->v[AP_YPOS] = 1.f; a->rel[AP_YPOS] = 1; a->v[AP_YANCHOR] = 1.f; a->rel[AP_YANCHOR] = 1;
+	a->v[AP_ZOOM] = a->v[AP_XZOOM] = a->v[AP_YZOOM] = a->v[AP_ALPHA] = 1.f;
+	a->dim[AP_XPOS] = gw; a->dim[AP_YPOS] = gh; a->dim[AP_XANCHOR] = img_w; a->dim[AP_YANCHOR] = img_h;
+	if (prog < 0 || prog >= natl) return;
+	atl_block(&atl_words[prog], natl - prog, (float)(now_ms() - t0), a, 0);
+}
+
+static int cam_prog = -1; static unsigned cam_t0;   /* camera: an ATL program applied to the master layer */
+static float shake_x, shake_y;
+static float move_t = 1; static int move_warp;   /* TR_MOVE progress: images glide from their place in prev[] */
+static Shown prev[];
+static int nprev;     /* screen shake (hpunch/vpunch/Shake): offset of every shown image */
+static void draw_shown(const Shown *s, unsigned alpha_mul) {
+	Tag *t = &tags[s->tag];
+	Place pl = { SCR_W / 2, 500, SCR_H - 1, 1000, 1000, 1000 };
+	if (s->place >= 0 && s->place < nplace) pl = places[s->place];
+	int flip = pl.zoom < 0, atl = s->place < -1;
+	float zoom = (flip ? -pl.zoom : pl.zoom) / 1000.f, zoom_y = zoom;
+	int first = 1; float x0 = 0, y0 = 0, W = 0;
+	AtlState as;
+	if (atl) {
+		int j0 = 0; while (j0 < t->n && !ent_active(t, s, j0)) j0++;
+		FileRec *f0 = j0 < t->n ? &files[t->e[j0].file] : NULL;
+		atl_eval(-2 - s->place, s->t0, f0 ? f0->ow : 0, f0 ? f0->oh : 0, &as);
+		float zx = as.v[AP_ZOOM] * as.v[AP_XZOOM], zy = as.v[AP_ZOOM] * as.v[AP_YZOOM];
+		flip = zx < 0; blit_vflip_next = zy < 0; zoom = flip ? -zx : zx; zoom_y = zy < 0 ? -zy : zy;
+		float a = as.v[AP_ALPHA]; pl.alpha = (short)(a < 0 ? 0 : a > 1 ? 1000 : a * 1000);
+	}
+	for (int j = 0; j < t->n; j++) {
+		if (!ent_active(t, s, j)) continue;
+		Ent *e = &t->e[j];
+		FileRec *fr = &files[e->file];
+		if (first) {
+			W = fr->ow * zoom; float H = fr->oh * zoom_y;
+			if (atl) {
+				as.dim[AP_XANCHOR] = W; as.dim[AP_YANCHOR] = H;
+				x0 = gx + atl_px(&as, AP_XPOS) + as.v[AP_XOFF] - (as.rel[AP_XANCHOR] ? as.v[AP_XANCHOR] * W : as.v[AP_XANCHOR] * zoom) + shake_x;
+				y0 = gy + atl_px(&as, AP_YPOS) + as.v[AP_YOFF] - (as.rel[AP_YANCHOR] ? as.v[AP_YANCHOR] * H : as.v[AP_YANCHOR] * zoom_y) + shake_y;
+				blit_rot = as.v[AP_ROT] * 0.017453293f; blit_cx = x0 + W / 2; blit_cy = y0 + H / 2;
+			} else { x0 = pl.x - pl.xa / 1000.f * W + shake_x; y0 = pl.y - pl.ya / 1000.f * H + shake_y; }
+			first = 0;
+			if (s->layer == 0 && cam_prog < -1) {          /* camera: zoom and move the whole master layer */
+				AtlState cs; atl_eval(-2 - cam_prog, cam_t0, gw, gh, &cs);
+				float cz = cs.v[AP_ZOOM] * cs.v[AP_XZOOM], czy = cs.v[AP_ZOOM] * cs.v[AP_YZOOM];
+				if (cz < 0) cz = -cz; if (czy < 0) czy = -czy;
+				float ox = gx + atl_px(&cs, AP_XPOS) + cs.v[AP_XOFF] - (cs.rel[AP_XANCHOR] ? cs.v[AP_XANCHOR] * gw : cs.v[AP_XANCHOR]) * cz;
+				float oy = gy + atl_px(&cs, AP_YPOS) + cs.v[AP_YOFF] - (cs.rel[AP_YANCHOR] ? cs.v[AP_YANCHOR] * gh : cs.v[AP_YANCHOR]) * czy;
+				x0 = ox + (x0 - gx) * cz; y0 = oy + (y0 - gy) * czy; W *= cz; zoom *= cz; zoom_y *= czy;
+				blit_cx = x0 + W / 2; blit_cy = y0 + fr->oh * zoom_y / 2;
+			}
+			if (move_t < 1 && !atl) {          /* with move: from the old static place (same tag and layer) */
+				for (int k = 0; k < nprev; k++) if (prev[k].tag == s->tag && prev[k].layer == s->layer && prev[k].place != s->place && prev[k].place >= 0 && prev[k].place < nplace) {
+					Place *o = &places[prev[k].place]; float oz = (o->zoom < 0 ? -o->zoom : o->zoom) / 1000.f;
+					float ox = o->x - o->xa / 1000.f * fr->ow * oz, oy = o->y - o->ya / 1000.f * fr->oh * oz, t = move_warp ? .5f - cosf(3.14159265f * move_t) / 2 : move_t;
+					x0 = ox + (x0 - ox) * t; y0 = oy + (y0 - oy) * t; break;
+				}
+			}
+		}
+		unsigned a = (unsigned)(pl.alpha * alpha_mul / 1000);
+		if (a > 255) a = 255;
+		if (fr->kind == 1) { fill_rect(gx, gy, gw, gh, (fr->color & 0xFFFFFF) | ((((fr->color >> 24) * a) / 255) << 24)); continue; }
+		if (fr->kind == 5 || fr->kind == 6) {
+			blit_flip = flip;
+			draw_movie_file(e->file, x0, y0, zoom, a << 24 | 0xFFFFFF, s->t0);
+			blit_flip = 0; continue;
+		}
+		Tex *tx = get_tex(e->file);
+		if (tx) {
+			blit_flip = flip; blit_vflip = blit_vflip_next;
+			float H = fr->oh * zoom_y;
+			float lx = flip ? x0 + W - (fr->ox + fr->w * tx->extra / 1000.f) * zoom : x0 + fr->ox * zoom;   /* layer mirrored in the canvas */
+			float ly = blit_vflip ? y0 + H - (fr->oy + fr->h * tx->extra / 1000.f) * zoom_y : y0 + fr->oy * zoom_y;
+			draw_tex2(tx, lx, ly, zoom, zoom_y, a << 24 | 0xFFFFFF);
+			blit_flip = 0; blit_vflip = 0;
+		}
+	}
+	blit_rot = 0; blit_vflip_next = 0;
+}
+
+static void draw_scene(Shown *s, int n) {
+	int lo = 1 << 30, hi = -(1 << 30);
+	if (gw < SCR_W || gh < SCR_H - 2) sceGuScissor(gx, gy, gw, gh);     /* bars stay black */
+	for (int i = 0; i < n; i++) { if (s[i].layer < lo) lo = s[i].layer; if (s[i].layer > hi) hi = s[i].layer; }
+	for (int L = lo; L <= hi; ) {                  /* layers bottom to top, show order within a layer */
+		int next = 1 << 30;
+		for (int i = 0; i < n; i++) { if (s[i].layer == L) draw_shown(&s[i], 255); else if (s[i].layer > L && s[i].layer < next) next = s[i].layer; }
+		L = next;
+	}
+	sceGuScissor(0, 0, SCR_W, SCR_H);
+}
+
+/* ------------------------------------------------------------------------------------------------ interpreter state */
+enum { ST_RUN, ST_SAY, ST_MENU, ST_PAUSE, ST_TRANS, ST_TITLE, ST_SYS, ST_SLOTS, ST_PREFS, ST_HISTORY, ST_END, ST_MOVIE, ST_SCREEN };
+/* screen.c (screen-language subset), included below */
+static int scr_op(const int *c); static void scr_draw(void); static void scr_title(void); static void scr_reset(void);
+static void scr_load(void); static int scr_input(void); static int scr_title_on;
+static int state = ST_TITLE, pc, interact_pc, stack[64], sp;
+/* say */
+static int say_char = -1, say_text = -1, say_page, box_hidden;
+static char say_buf[2048];
+static const char *ls[MAXLINES], *le[MAXLINES]; static int nlines;
+static unsigned say_start;
+static int box_page_lines = 4;     /* say box lines per page (the game's textbox height decides, 3..5) */
+static int FD = 0, FN = 1, FU = 0, FC = 0;      /* fonts: dialogue, name, menus, choices (skin.c) */
+static int say_wrap_w = SCR_W - 32;
+static int say_font_cur = 0;
+static int FD0, FC0;                  /* dialogue / choice fonts before the Text size preference */
+static int fsz(int f);
+static void apply_text_size(void);          /* font of the current speaker's dialogue (box height) */
+#define BOX_LINES box_page_lines
+static int box_lines = 4;          /* say box height in lines (menus: just what the caption needs) */
+/* lists (script menus, title, system menu, slots, preferences) */
+#define LISTBUF 640                      /* a choice's full text (markup and interpolation included) */
+typedef struct { int n, sel, top; const char *text[16]; int val[16]; char buf[16][LISTBUF]; } List;
+static List list;
+static int choice_first;              /* first row of the choice scroll window (reset per menu) */
+static unsigned choice_cut; static int choice_cut_seen = -1;   /* choices whose text did not fit (should stay 0) */
+static int menu_caption_char = -1, menu_caption = -1;
+static int back_state, slots_saving;
+/* pause / transition */
+static unsigned pause_until; static int pause_click;
+static int tr_kind, tr_d1, tr_d2, tr_d3; static unsigned tr_start, tr_color = 0xFF000000;   /* kind: 1 dissolve, 2 fade (colour), 4 shake */
+static unsigned tr_frames, tr_us_sum, tr_us_max, tr_last_us, tr_logged, tr_slow_frames;
+static int autoplay_ms, autoplay_skip; static unsigned state_since;
+static int skipping;
+/* preferences (prefs.bin in the game folder) */
+typedef struct { char magic[4]; int cps, afm, music, sfx, voice, textsize; } Prefs;   /* textsize: 0 small 1 normal 2 large */
+static Prefs prefs = { "RVP2", 60, 0, 70, 80, 100, 1 };
+static const int cps_steps[] = { 0, 120, 60, 30 };            /* Instant / Fast / Normal / Slow */
+static const char *const cps_names[] = { "Instant", "Fast", "Normal", "Slow" };
+static const char *const afm_names[] = { "Off", "Slow", "Normal", "Fast" };
+/* history */
+#define HIST 64
+static struct { int c, text; } hist[HIST]; static int nhist, hist_head, hist_scroll;
+/* music state (for saves) and requests coalesced while skipping */
+typedef struct { int valid, kind, n, files[16], fi, fo, loop; unsigned t; } MusicReq;
+static MusicReq cur_music, pend_music;
+static int voice_n, voice_files[16];
+static int clip_queue[VN_CLIPS] = { -1, -1, -1 };
+static int expr_str;
+static unsigned char *is_pers; static int pers_dirty;     /* persistent.* variables */
+static int nvl_n, nvl_c[24], nvl_t[24];                    /* NVL page entries (character, text) */
+/* renpy.movie_cutscene */
+static int cut_file = -1, cut_stopm; static MusicReq cut_music;
+
+/* ---- lists / sets (flag 2) and dicts (flag 3, key/value pairs): each list variable owns one pool entry; literals
+ * use a small ring of temporaries; assigning copies into the variable's own entry */
+typedef struct { int n, cap; int *v; unsigned char *f; } VList;
+#define NVL 192
+#define VL_TMP0 176                      /* 176..191: temporaries */
+static VList vl[NVL]; static int vl_used, vl_tmp;
+static void vl_push(int id, int v, int f) {
+	VList *l = &vl[id];
+	if (l->n == l->cap) { int c = l->cap ? l->cap * 2 : 8; int *nv = realloc(l->v, c * 4); unsigned char *nf = realloc(l->f, c); if (!nv || !nf) return; l->v = nv; l->f = nf; l->cap = c; }
+	l->v[l->n] = v; l->f[l->n] = (unsigned char)f; l->n++;
+}
+static int vl_tmp_new(void) { int id = VL_TMP0 + (vl_tmp++ % (NVL - VL_TMP0)); vl[id].n = 0; return id; }
+static int vl_same(int a, int af, int b, int bf) {
+	if (af == 1 && bf == 1) return a == b || !strcmp(str[a < nstr && a >= 0 ? a : nstr], str[b < nstr && b >= 0 ? b : nstr]);
+	return a == b && (af == 1) == (bf == 1);
+}
+static int vl_find(int id, int kind, int v, int f) {     /* index of v (dict: of the key), -1 */
+	VList *l = &vl[id]; int step = kind == 3 ? 2 : 1;
+	for (int i = 0; i < l->n; i += step) if (vl_same(l->v[i], l->f[i], v, f)) return i;
+	return -1;
+}
+static int var_own_list(int var) {        /* the pool entry a list variable writes into */
+	if (var_list[var] < 0 && vl_used < VL_TMP0) var_list[var] = vl_used++;
+	return var_list[var] >= 0 ? var_list[var] : VL_TMP0;
+}
+static void vl_copy(int dst, int src) { if (dst == src) return; vl[dst].n = 0; for (int i = 0; i < vl[src].n; i++) vl_push(dst, vl[src].v[i], vl[src].f[i]); }
+void var_list_reset(int var) {     /* back to its default value */
+	int k = var_init[var];
+	if (k < 0 || k >= nlinit) return;
+	int id = var_own_list(var); vl[id].n = 0;
+	for (int i = 0; i < linit_n[k]; i++) vl_push(id, linit_v[k][i], linit_f[k][i]);
+	vars[var] = id; var_str[var] = linit_kind[k];
+}
+static int expr_id;                       /* a list result's pool entry */
+
+static int eval(int e) {
+	int st[32], sf[32], n = 0;
+	for (;;) {
+		int op = exprs[e++];
+		switch (op) {
+		case E_END: expr_str = n ? sf[n - 1] : 0; expr_id = n ? st[n - 1] : 0;
+			if (n && sf[n - 1] >= 2) return vl[st[n - 1] & (NVL - 1)].n;            /* a list is true when not empty */
+			return n ? st[n - 1] : 0;
+		case E_INT: case E_STR: if (n < 32) { sf[n] = op == E_STR; st[n++] = exprs[e]; } e++; break;
+		case E_VAR: if (n < 32) { int v = exprs[e]; sf[n] = v < nvar ? var_str[v] : 0; st[n++] = v < nvar ? vars[v] : 0; } e++; break;
+		case E_NOT: if (n) { st[n - 1] = !st[n - 1]; sf[n - 1] = 0; } break;
+		case E_NEG: if (n) { st[n - 1] = -st[n - 1]; sf[n - 1] = 0; } break;
+		case E_RAND: if (n >= 2) { int b = st[--n], a = st[n - 1]; unsigned span = (unsigned)b - (unsigned)a + 1; st[n - 1] = b >= a ? a + (int)(span ? (unsigned)rand() % span : (unsigned)rand()) : a; sf[n - 1] = 0; } break;
+		case E_CHOICE: { int k = exprs[e++]; if (k > 0 && n >= k) { int pick = n - k + (int)((unsigned)rand() % (unsigned)k); st[n - k] = st[pick]; sf[n - k] = sf[pick]; n -= k - 1; } break; }
+		case E_LIST: case E_DICT: {
+			int k = exprs[e++], cnt = op == E_DICT ? k * 2 : k; if (n < cnt) return 0;
+			int id = vl_tmp_new(); n -= cnt;
+			for (int i = 0; i < cnt; i++) vl_push(id, st[n + i], sf[n + i]);
+			st[n] = id; sf[n] = op == E_DICT ? 3 : 2; n++; break; }
+		case E_IN: {
+			if (n < 2) return 0;
+			int c = st[--n], cf = sf[n], a = st[n - 1], af = sf[n - 1], r = 0;
+			if (cf >= 2) r = vl_find(c & (NVL - 1), cf, a, af) >= 0;
+			else if (cf == 1 && af == 1) r = strstr(str[c < nstr && c >= 0 ? c : nstr], str[a < nstr && a >= 0 ? a : nstr]) != NULL;
+			st[n - 1] = r; sf[n - 1] = 0; break; }
+		case E_LEN:
+			if (n) { int c = st[n - 1], cf = sf[n - 1]; st[n - 1] = cf >= 2 ? vl[c & (NVL - 1)].n / (cf == 3 ? 2 : 1) : cf == 1 ? (int)strlen(str[c < nstr && c >= 0 ? c : nstr]) : 0; sf[n - 1] = 0; }
+			break;
+		case E_INDEX: {
+			if (n < 2) return 0;
+			int k = st[--n], kf = sf[n], c = st[n - 1], cf = sf[n - 1], v = 0, f = 0;
+			if (cf == 2) { VList *l = &vl[c & (NVL - 1)]; if (k < 0) k += l->n; if (k >= 0 && k < l->n) { v = l->v[k]; f = l->f[k]; } }
+			else if (cf == 3) { int i = vl_find(c & (NVL - 1), 3, k, kf); if (i >= 0) { v = vl[c & (NVL - 1)].v[i + 1]; f = vl[c & (NVL - 1)].f[i + 1]; } }
+			st[n - 1] = v; sf[n - 1] = f; break; }
+		case E_APPEND: case E_ADD: case E_REMOVE: case E_SETITEM: case E_CLEAR: {
+			int need = op == E_SETITEM ? 3 : op == E_CLEAR ? 1 : 2; if (n < need) return 0;
+			int base = n - need, c = st[base], cf = sf[base];
+			if (cf < 2) { cf = op == E_SETITEM && sf[base + 1] == 1 ? 3 : 2; c = vl_tmp_new(); }   /* None -> a new list */
+			int id = c & (NVL - 1); VList *l = &vl[id];
+			if (op == E_CLEAR) l->n = 0;
+			else if (op == E_APPEND) vl_push(id, st[base + 1], sf[base + 1]);
+			else if (op == E_ADD) { if (vl_find(id, cf, st[base + 1], sf[base + 1]) < 0) vl_push(id, st[base + 1], sf[base + 1]); }
+			else if (op == E_REMOVE) {
+				int i = vl_find(id, cf, st[base + 1], sf[base + 1]), w = cf == 3 ? 2 : 1;
+				if (i >= 0) { memmove(&l->v[i], &l->v[i + w], (l->n - i - w) * 4); memmove(&l->f[i], &l->f[i + w], l->n - i - w); l->n -= w; }
+			} else {
+				if (cf == 3) { int i = vl_find(id, 3, st[base + 1], sf[base + 1]); if (i >= 0) { l->v[i + 1] = st[base + 2]; l->f[i + 1] = sf[base + 2]; } else { vl_push(id, st[base + 1], sf[base + 1]); vl_push(id, st[base + 2], sf[base + 2]); } }
+				else { int k = st[base + 1]; if (k < 0) k += l->n; if (k >= 0 && k < l->n) { l->v[k] = st[base + 2]; l->f[k] = sf[base + 2]; } }
+			}
+			n = base; st[n] = id; sf[n] = cf; n++; break; }
+		case E_BIN: {
+			int k = exprs[e++]; if (n < 2) return 0;
+			int b = st[--n], a = st[n - 1], r = 0;
+			if (sf[n] && sf[n - 1] && (k == 6 || k == 7)) r = (k == 6) == !strcmp(str[a < nstr ? a : nstr], str[b < nstr ? b : nstr]);
+			else switch (k) {
+			case 1: r = a + b; break; case 2: r = a - b; break; case 3: r = a * b; break; case 4: r = b ? a / b : 0; break;
+			case 5: r = b ? a % b : 0; break; case 6: r = a == b; break; case 7: r = a != b; break; case 8: r = a < b; break;
+			case 9: r = a <= b; break; case 10: r = a > b; break; case 11: r = a >= b; break; case 12: r = a && b; break; case 13: r = a || b; break;
+			}
+			st[n - 1] = r; sf[n - 1] = 0; break; }
+		default: return 0;
+		}
+	}
+}
+
+/* text with \x01<var>\x02 interpolations expanded */
+static void expand(const char *src, char *out, int len) {
+	int o = 0;
+	while (*src && o < len - 1) {
+		if (*src == 1) {
+			int v = atoi(src + 1);
+			while (*src && *src != 2) src++;
+			if (*src) src++;
+			char num[16]; const char *val = num;
+			if (v >= 0 && v < nvar && var_str[v]) val = str[vars[v] >= 0 && vars[v] < nstr ? vars[v] : nstr];
+			else snprintf(num, sizeof num, "%d", v >= 0 && v < nvar ? vars[v] : 0);
+			while (*val && o < len - 1) out[o++] = *val++;
+		} else out[o++] = *src++;
+	}
+	out[o] = 0;
+}
+static const char *xs(int sid) { static char b[4][256]; static int k; k = (k + 1) & 3; expand(str[sid >= 0 && sid < nstr ? sid : nstr], b[k], 256); return b[k]; }
+
+static void build_menu(int at);
+static void set_state(int s) { state = s; state_since = now_ms(); if (s == ST_MENU && code[interact_pc] == OP_MENU) build_menu(interact_pc); }
+static void interaction(void) { memcpy(prev, shown, sizeof shown); nprev = nshown; }
+static void file_path(int f, char *out, int n) { data_path(str[files[f].path], out, n); }
+
+/* ---- audio glue */
+static void apply_volumes(void) { vn_audio_volumes(prefs.music, prefs.sfx, prefs.voice); }
+static void stream_files(int stream, int kind, const int *f, int n, int fi, int fo, int loop) {
+	if ((debug_flags & 16) && stream == VN_VOICE) return;     /* debug: no voice */
+	if ((debug_flags & 32) && stream == VN_MUSIC) return;     /* debug: no music */
+	if (debug_flags & 128) for (int i = 0; i < n; i++) lr_printf("audioreq", "stream=%d kind=%d %s", stream, kind, f[i] >= 0 && f[i] < nfile ? str[files[f[i]].path] : "?");
+	static char paths[16][200]; const char *pp[16]; int k = 0;
+	for (int i = 0; i < n && k < 16; i++) if (f[i] >= 0 && f[i] < nfile) { file_path(f[i], paths[k], 200); pp[k] = paths[k]; k++; }
+	if (stream == VN_VOICE) { static unsigned nv; if (nv++ < 6) lr_printf("voicereq", "kind=%d n=%d k=%d %s", kind, n, k, k ? pp[0] : "-"); }
+	vn_stream_request(stream, k ? kind : VN_STOP, pp, k, fi, fo, loop);
+}
+static void music_do(const MusicReq *r) {
+	if (r->kind == VN_STOP) cur_music.valid = 0;
+	else if (r->kind == VN_PLAY || !cur_music.valid) { cur_music = *r; cur_music.kind = VN_PLAY; }
+	else {   /* queue: what plays after the current track */
+		cur_music.n = 0;
+		for (int i = 0; i < r->n; i++) cur_music.files[cur_music.n++] = r->files[i];
+		cur_music.loop = r->loop;
+	}
+	stream_files(VN_MUSIC, r->kind, r->files, r->n, r->fi, r->fo, r->loop);
+}
+static void music_request(int kind, const int *f, int n, int fi, int fo, int loop) {
+	MusicReq r; memset(&r, 0, sizeof r);
+	r.valid = 1; r.kind = kind; r.n = n > 16 ? 16 : n; memcpy(r.files, f, r.n * 4); r.fi = fi; r.fo = fo; r.loop = loop; r.t = now_ms();
+	if (skipping) {          /* coalesce while skipping: only the last change is played (when skip stops / settles) */
+		if (kind == VN_QUEUE && pend_music.valid && pend_music.kind != VN_STOP) { r.kind = VN_PLAY; }
+		pend_music = r; return;
+	}
+	pend_music.valid = 0;
+	music_do(&r);
+}
+static void music_pending_tick(void) {
+	if (pend_music.valid && (!skipping || now_ms() - pend_music.t > 1500)) {
+		pend_music.fo = pend_music.fo < 300 ? pend_music.fo : 300;
+		pend_music.valid = 0; music_do(&pend_music);
+	}
+}
+
+static short *clip_pcm[VN_CLIPS]; static int clip_file[VN_CLIPS] = { -1, -1, -1 }, clip_frames[VN_CLIPS];
+static void sound_play(int ch, int f, int loop) {
+	if (f < 0 || f >= nfile || skipping) return;
+	if (ch < 0 || ch >= VN_CLIPS) ch = 0;
+	vn_clip_stop(ch);
+	if (clip_file[ch] != f) {
+		sceKernelDelayThread(25000);            /* let the output thread drop the old clip */
+		free(clip_pcm[ch]); clip_pcm[ch] = NULL; clip_file[ch] = -1;
+		char path[320]; file_path(f, path, sizeof path);
+		int len; clip_pcm[ch] = (short *)slurp(path, &len);
+		if (clip_pcm[ch]) { clip_file[ch] = f; clip_frames[ch] = len / 2; }
+	}
+	if (clip_pcm[ch]) vn_clip_play(ch, clip_pcm[ch], clip_frames[ch], files[f].fmt ? 2 : 1, loop);
+	mem_sample();
+}
+
+/* ---- say */
+/* typing: say_seg = where the current run of typing began (line start, after a {w}, a page turn or {fast}),
+ * say_start = when. say_lim() walks from say_seg spending the elapsed time at the current speed ({cps} tags) and
+ * stops at a {w} marker (say_hold). Skipping shows everything and ignores waits. */
+static const char *say_seg, *say_hold, *say_hold_seen; static unsigned say_hold_since; static int say_hold_ms;
+static const char *say_lim(void) {
+	say_hold = NULL;
+	if (skipping) return say_buf + strlen(say_buf);
+	int cps = prefs.cps, mult = 100;
+	for (const char *q = say_buf; q < say_seg && *q;) {
+		if (*q != MK) { q++; continue; }
+		if (q[1] == 'p') cps = atoi(q + 2); else if (q[1] == 'q') mult = atoi(q + 2); else if (q[1] == 'P') { cps = prefs.cps; mult = 100; }
+		q = mk_step(q, NULL);
+	}
+	unsigned long long budget = (unsigned long long)(now_ms() - say_start) * 1000;
+	const char *p = say_seg;
+	while (*p) {
+		if (*p == MK) {
+			if (p[1] == 'w') { say_hold = p; say_hold_ms = atoi(p + 2); return p; }
+			if (p[1] == 'p') cps = atoi(p + 2); else if (p[1] == 'q') mult = atoi(p + 2); else if (p[1] == 'P') { cps = prefs.cps; mult = 100; }
+			p = mk_step(p, NULL); continue;
+		}
+		if (cps > 0) {
+			unsigned cost = 100000000u / ((unsigned)cps * (unsigned)(mult > 0 ? mult : 100));
+			if (budget < cost) return p;
+			budget -= cost;
+		}
+		utf8(&p);
+	}
+	return p;
+}
+static const char *page_end(void) { int last = (say_page + 1) * BOX_LINES; if (last > nlines) last = nlines; return last > 0 ? le[last - 1] : say_buf; }
+static void start_say(int c, int text) {
+	say_char = c; say_text = text; say_page = 0; say_start = now_ms();
+	expand(str[text], say_buf, sizeof say_buf);
+	{ SayCol k = say_col(c, 0); int nv = c >= 0 && c < nchar && chars[c].nvl; say_font_cur = k.font; nlines = wrap(nv ? FD : k.font, say_buf, nv ? SCR_W - 48 : k.w, ls, le); }
+	say_seg = say_buf; say_hold_seen = NULL;
+	for (const char *q = say_buf; *q;) { if (*q == MK) { if (q[1] == 'f') say_seg = q + 2; q = mk_step(q, NULL); } else q++; }   /* {fast} */
+	hist[hist_head].c = c; hist[hist_head].text = text; hist_head = (hist_head + 1) % HIST; if (nhist < HIST) nhist++;
+	set_state(ST_SAY);
+}
+static int say_has(char cmd) { for (const char *q = say_buf; *q;) { if (*q == MK) { if (q[1] == cmd) return 1; q = mk_step(q, NULL); } else q++; } return 0; }
+
+static void start_trans(int kind, int d1, int d2, int d3);
+static void build_menu(int at) {
+	int n = code[at + 3]; const int *it = &code[at + 4];
+	list.n = 0; list.sel = 0; list.top = -1; choice_first = 0;
+	for (int i = 0; i < n && list.n < 16; i++) {
+		if (it[i * 3 + 1] >= 0 && !eval(it[i * 3 + 1])) continue;
+		int sid = it[i * 3]; const char *src = str[sid >= 0 && sid < nstr ? sid : nstr];
+		expand(src, list.buf[list.n], LISTBUF);       /* the full text: never cut (a 96-byte copy cut long options) */
+		if (strlen(list.buf[list.n]) + 1 >= LISTBUF) { static int w; if (w++ < 4) lr_printf("warn", "choice text longer than %d bytes cut: %.40s", LISTBUF, src); }
+		list.text[list.n] = list.buf[list.n]; list.val[list.n] = it[i * 3 + 2]; list.n++;
+	}
+	menu_caption_char = code[at + 1]; menu_caption = code[at + 2];
+}
+
+static void run(void) {
+	for (int guard = 0; state == ST_RUN && guard < 20000; guard++) {
+		if (pc < 0 || pc >= ncode) { set_state(ST_END); return; }
+		int *c = &code[pc];
+		switch (c[0]) {
+		case OP_SAY: {
+			int na = c[3];
+			if (c[1] >= 0 && c[1] < nchar && chars[c[1]].image >= 0 && na) show_image(chars[c[1]].image, -1, 0, na, &c[4], 1);
+			if (voice_n && !skipping) stream_files(VN_VOICE, VN_PLAY, voice_files, voice_n, 0, 0, 0);
+			else if (vn_stream_playing(VN_VOICE)) vn_stream_request(VN_VOICE, VN_STOP, NULL, 0, 0, 0, 0);
+			voice_n = 0;
+			if (c[1] >= 0 && c[1] < nside && side[c[1]][0] >= 0 && na) {      /* side image attributes */
+				char *k = side_attr[c[1]]; k[0] = 0;
+				for (int i = 0; i < na; i++) { int l = strlen(k); snprintf(k + l, 64 - l, "%s%s", l ? " " : "", str[c[4 + i]]); }
+			}
+			if (c[1] >= 0 && c[1] < nchar && chars[c[1]].nvl) {
+				if (nvl_n == 24) { memmove(nvl_c, nvl_c + 1, 23 * 4); memmove(nvl_t, nvl_t + 1, 23 * 4); nvl_n--; }
+				nvl_c[nvl_n] = c[1]; nvl_t[nvl_n] = c[2]; nvl_n++;
+			}
+			interact_pc = pc; pc += 4 + na; interaction(); start_say(c[1], c[2]);
+			return; }
+		case OP_SHOW: show_image(c[1], c[2], c[3], c[4], &c[5], 0); pc += 5 + c[4]; break;
+		case OP_SCENE: { int k = 0; for (int i = 0; i < nshown; i++) if (shown[i].layer != c[1]) shown[k++] = shown[i]; nshown = k; pc += 2; break; }
+		case OP_HIDE: { int i = find_shown(shown, nshown, c[1], c[2]); if (i >= 0) { memmove(&shown[i], &shown[i + 1], (nshown - i - 1) * sizeof(Shown)); nshown--; } pc += 3; break; }
+		case OP_WITH: pc += 5;
+			if (c[1] == 3 && !skipping) { interaction(); pause_click = 0; pause_until = now_ms() + c[2]; interact_pc = pc - 5; set_state(ST_PAUSE); return; }
+			if (c[1] && c[1] != 3 && !skipping) { start_trans(c[1], c[2], c[3], c[4]); return; }
+			interaction(); break;
+		case OP_PLAY: case OP_QUEUE: {
+			int ch = c[1], n = c[5]; const int *f = &c[6];
+			if (ch == 0) music_request(c[0] == OP_QUEUE ? VN_QUEUE : VN_PLAY, f, n, c[2], c[3], c[4]);
+			else if (ch == 2) { voice_n = n > 16 ? 16 : n; memcpy(voice_files, f, voice_n * 4); }
+			else if (n) {
+				int slot = ch == 1 ? 0 : ch == 3 ? 1 : 2;
+				if (c[0] == OP_QUEUE && vn_clip_busy(slot)) clip_queue[slot] = f[0];
+				else sound_play(slot, f[0], c[4]);
+			}
+			pc += 6 + n; break; }
+		case OP_STOP:
+			if (c[1] == 0) music_request(VN_STOP, NULL, 0, 0, c[2], 0);
+			else if (c[1] == 2) vn_stream_request(VN_VOICE, VN_STOP, NULL, 0, 0, 0, 0);
+			else { int slot = c[1] == 1 ? 0 : c[1] == 3 ? 1 : 2; vn_clip_stop(slot); clip_queue[slot] = -1; }
+			pc += 3; break;
+		case OP_PAUSE: interact_pc = pc; pc += 2; interaction(); pause_click = c[1] < 0; pause_until = now_ms() + (c[1] < 0 ? 0 : c[1]); set_state(ST_PAUSE); return;
+		case OP_MENU: interact_pc = pc; interaction(); build_menu(pc); set_state(ST_MENU); return;
+		case OP_MOVIE:                     /* MOVIE file loops stop_music: full-screen cutscene, Cross skips */
+			pc += 4;
+			if (skipping || movie_idx(c[1]) < 0 || files[c[1]].kind != 5) break;
+			interact_pc = pc - 4; interaction();
+			cut_file = c[1]; cut_stopm = c[3]; cut_music = cur_music;
+			lr_printf("movie", "cutscene file=%d at %u ms", c[1], sceKernelGetSystemTimeLow() / 1000);
+			if (cut_stopm) music_request(VN_STOP, NULL, 0, 0, 300, 0);
+			set_state(ST_MOVIE); return;
+		case OP_JUMP: pc = c[1]; break;
+		case OP_CALL: if (sp < 64) stack[sp++] = pc + 2; pc = c[1]; break;
+		case OP_RETURN: if (sp == 0) { set_state(ST_END); lr_milestone("end"); return; } pc = stack[--sp]; break;
+		case OP_JMPF: pc = eval(c[1]) ? pc + 3 : c[2]; break;
+		case OP_SCREEN: if (scr_op(c)) return; pc += 4 + 2 * c[3]; break;
+		case OP_SET: if (c[1] < nvar) {
+			int v = eval(c[2]);
+			if (expr_str >= 2) { int own = var_own_list(c[1]); vl_copy(own, expr_id & (NVL - 1)); vars[c[1]] = own; }   /* lists: copied into the variable's own entry */
+			else vars[c[1]] = v;
+			var_str[c[1]] = expr_str; if (is_pers && is_pers[c[1]]) pers_dirty = 1; } pc += 3; break;
+		case OP_NVLCLEAR: nvl_n = 0; pc += 1; break;
+		case OP_CAMERA: cam_prog = c[1]; cam_t0 = now_ms(); pc += 2; break;
+		default: pc++; break;
+		}
+	}
+}
+
+/* ---- preload: while the player reads, load the images the next SHOW statements need (one per frame, only into
+ * free budget). Follows the straight-line code and unconditional jumps; stops at menus and branches. */
+/* scans straight-line code from p (following jumps, the true side of an `if`), queues the textures its SHOW
+ * statements need; returns 0 when the loader queue is full */
+static int preload_scan(int p) {
+	int words = 0, jumps = 0;
+	while (p >= 0 && p < ncode && words < 600) {
+		int *c = &code[p]; int len;
+		switch (c[0]) {
+		case OP_SAY: len = 4 + c[3]; break;
+		case OP_SHOW: {
+			len = 5 + c[4];
+			Tag *t = &tags[c[1]];
+			for (int j = 0; j < t->n; j++) {
+				Ent *e = &t->e[j]; int want = 0;
+				if (t->layered) { want = e->attr < 0 || e->dflt; for (int k = 0; k < c[4]; k++) if (c[5 + k] == e->attr) want = 1; }
+				else if (c[4] && !strcmp(str[e->attr], str[c[5]])) want = 1;
+				else if (!c[4] && j == 0) want = 1;
+				if (!want || files[e->file].kind != 0 || find_tex(e->file) || loader_busy(e->file) >= 0) continue;
+				if (lq_sema < 0) { load_tex(e->file, 1); return 0; }      /* no loader: one synchronous load per frame */
+				if (!loader_request(e->file)) return 0;
+			}
+			break; }
+		case OP_RETURN: return 1;
+		case OP_SCENE: len = 2; break;
+		case OP_HIDE: len = 3; break;
+		case OP_WITH: len = 5; break;
+		case OP_PLAY: case OP_QUEUE: len = 6 + c[5]; break;
+		case OP_STOP: len = 3; break;
+		case OP_PAUSE: len = 2; break;
+		case OP_SET: len = 3; break;
+		case OP_NVLCLEAR: len = 1; break;
+		case OP_CAMERA: len = 2; break;
+		case OP_MOVIE: len = 4; break;
+		case OP_JMPF: len = 3; break;                /* assume the condition holds: the common, straight path */
+		case OP_JUMP: if (++jumps > 6) return 1; p = c[1]; continue;
+		default: return 1;                         /* menu, call, screens: stop */
+		}
+		p += len; words += len;
+	}
+	return 1;
+}
+/* while the player reads (or chooses), the images the next scene needs are loaded in the background, so a
+ * transition does not stall on its first frame */
+static void preload_tick(void) {
+	if (now_ms() - state_since < 120) return;
+	if (state == ST_SAY || state == ST_PAUSE) { preload_scan(pc); return; }
+	if (state == ST_MENU && list.n) {
+		if (!preload_scan(list.val[list.sel])) return;    /* the focused choice first */
+		for (int i = 0; i < list.n; i++) if (!preload_scan(list.val[i])) return;
+	}
+}
+
+/* ------------------------------------------------------------------------------------------------ saves */
+#define SLOTS 6
+typedef struct { char magic[4]; unsigned script_bytes; int pc, sp, stack[64], nshown; Shown shown[MAXSHOW]; MusicReq music; int nvar; char where[48]; unsigned when; } SaveHdr;
+static char save_dir[300];       /* <game>/saves: saves and preferences */
+static void save_path(int slot, char *out, int n) { snprintf(out, n, "%s/save%d.bin", save_dir, slot); }
+static const char *where_label(int at) {
+	int best = -1;
+	for (int i = 0; i < nlabel; i++) if (label_pc[i] <= at && (best < 0 || label_pc[i] > label_pc[best])) best = i;
+	return best >= 0 ? str[label_name[best]] : "?";
+}
+static int save_game(int slot) {
+	SaveHdr h; memset(&h, 0, sizeof h);
+	memcpy(h.magic, "RVS3", 4); h.script_bytes = script_bytes; h.pc = interact_pc; h.sp = sp; memcpy(h.stack, stack, sizeof stack);
+	h.nshown = nprev; memcpy(h.shown, prev, sizeof prev); h.music = pend_music.valid ? pend_music : cur_music; h.nvar = nvar;
+	snprintf(h.where, sizeof h.where, "%s", where_label(interact_pc));
+	{ ScePspDateTime pt; sceRtcGetCurrentClockLocalTime(&pt); h.when = (unsigned)(pt.month * 1000000 + pt.day * 10000 + pt.hour * 100 + pt.minute); }
+	char p[320]; save_path(slot, p, sizeof p);
+	SceUID f = sceIoOpen(p, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+	if (f < 0) return -1;
+	sceIoWrite(f, &h, sizeof h); sceIoWrite(f, vars, nvar * 4); sceIoWrite(f, var_str, nvar);
+	for (int i = 0; i < nvar; i++) if (var_str[i] >= 2) { VList *l = &vl[vars[i] & (NVL - 1)]; sceIoWrite(f, &i, 4); sceIoWrite(f, &l->n, 4); sceIoWrite(f, l->v, l->n * 4); sceIoWrite(f, l->f, l->n); }   /* list contents */
+	sceIoClose(f);
+	lr_printf("save", "slot=%d pc=%d at=%s", slot, interact_pc, h.where);
+	return 0;
+}
+/* header only (vars = NULL) or full */
+static int read_save(int slot, SaveHdr *h, int *v, unsigned char *vs) {
+	char p[320]; save_path(slot, p, sizeof p);
+	SceUID f = sceIoOpen(p, PSP_O_RDONLY, 0);
+	if (f < 0) return -1;
+	int r = sceIoRead(f, h, sizeof *h);
+	if (r != sizeof *h || memcmp(h->magic, "RVS3", 4) || h->script_bytes != script_bytes || h->nvar != nvar) { sceIoClose(f); return -1; }
+	if (v) {
+		sceIoRead(f, v, nvar * 4); sceIoRead(f, vs, nvar);
+		int vi, cnt;
+		while (sceIoRead(f, &vi, 4) == 4 && sceIoRead(f, &cnt, 4) == 4 && vi >= 0 && vi < nvar && cnt >= 0 && cnt < 100000) {
+			int id = var_own_list(vi); vl[id].n = 0;
+			for (int k = 0; k < cnt; k++) { int x; sceIoRead(f, &x, 4); vl_push(id, x, 0); }
+			for (int k = 0; k < cnt; k++) { unsigned char fl = 0; sceIoRead(f, &fl, 1); if (k < vl[id].n) vl[id].f[k] = fl; }
+			v[vi] = id;
+		}
+	}
+	sceIoClose(f);
+	return 0;
+}
+static int load_game(int slot) {
+	SaveHdr h;
+	int *pv = malloc(nvar * 4 + 4); unsigned char *ps = malloc(nvar + 1);
+	if (pv && ps) { memcpy(pv, vars, nvar * 4); memcpy(ps, var_str, nvar); }
+	if (read_save(slot, &h, vars, var_str) < 0) { free(pv); free(ps); return -1; }
+	if (pv && ps && is_pers) for (int i = 0; i < nvar; i++) if (is_pers[i]) { vars[i] = pv[i]; var_str[i] = ps[i]; }   /* persistent stays */
+	free(pv); free(ps);
+	unsigned t0 = now_us();
+	pc = h.pc; sp = h.sp; memcpy(stack, h.stack, sizeof stack); nshown = h.nshown; memcpy(shown, h.shown, sizeof shown);
+	for (int i = 0; i < nshown && i < MAXSHOW; i++) shown[i].t0 = now_ms();     /* animations restart */
+	nprev = 0; pend_music.valid = 0; voice_n = 0; box_hidden = 0; cut_file = -1; nvl_n = 0; scr_reset();
+	vn_stream_request(VN_VOICE, VN_STOP, NULL, 0, 0, 0, 0);
+	if (h.music.valid && h.music.kind != VN_STOP) { h.music.kind = VN_PLAY; h.music.fi = 300; h.music.fo = 300; music_do(&h.music); }
+	else music_request(VN_STOP, NULL, 0, 0, 300, 0);
+	set_state(ST_RUN);
+	run();
+	lr_printf("load", "slot=%d pc=%d at=%s restore_us=%u", slot, pc, h.where, now_us() - t0);
+	return 0;
+}
+
+/* ------------------------------------------------------------------------------------------------ built-in screens */
+static void prefs_load(void) {
+	char p[320]; int l; snprintf(p, sizeof p, "%s/prefs.bin", save_dir);
+	unsigned char *b = slurp(p, &l);
+	if (b && l == sizeof(Prefs) && !memcmp(b, "RVP2", 4)) memcpy(&prefs, b, sizeof prefs);
+	free(b);
+	apply_volumes();
+}
+static void prefs_save(void) {
+	char p[320]; snprintf(p, sizeof p, "%s/prefs.bin", save_dir);
+	SceUID f = sceIoOpen(p, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+	if (f >= 0) { sceIoWrite(f, &prefs, sizeof prefs); sceIoClose(f); }
+}
+static void list_add(const char *t, int v) { if (list.n < 16) { snprintf(list.buf[list.n], LISTBUF, "%s", t); list.text[list.n] = list.buf[list.n]; list.val[list.n] = v; list.n++; } }
+static void list_reset(int top) { list.n = 0; list.sel = 0; list.top = top; }
+
+static void open_title(void) {
+	list_reset(110);
+	list_add("Start", 1); list_add("Load", 2); list_add("Preferences", 3); list_add("Quit", 4);
+	nshown = 0; nprev = 0; vn_clip_stop(0); pend_music.valid = 0; cut_file = -1;
+	vn_stream_request(VN_VOICE, VN_STOP, NULL, 0, 0, 0, 0);
+	if (mm_music >= 0) music_request(VN_PLAY, &mm_music, 1, 500, 500, 1); else music_request(VN_STOP, NULL, 0, 0, 500, 0);
+	set_state(ST_TITLE);
+	scr_title();
+}
+static void open_sys(void) {
+	back_state = state;
+	list_reset(40);
+	list_add("Return", 0); list_add("Save", 1); list_add("Load", 2); list_add("History", 5); list_add("Preferences", 6);
+	list_add("Main menu", 3); list_add("Quit", 4);
+	set_state(ST_SYS);
+}
+static void open_slots(int saving, int back) {
+	slots_saving = saving; back_state = back;
+	list_reset(24);
+	for (int i = 1; i <= SLOTS; i++) {
+		SaveHdr h; char t[96];
+		if (read_save(i, &h, NULL, NULL) == 0) {
+			unsigned w = h.when;   /* MMDDhhmm local time (sceRtc) */
+			snprintf(t, sizeof t, "%d. %s  %02u-%02u %02u:%02u", i, h.where, w / 1000000, w / 10000 % 100, w / 100 % 100, w % 100);
+		} else snprintf(t, sizeof t, "%d. empty", i);
+		list_add(t, i);
+	}
+	list_add("Back", 0);
+	set_state(ST_SLOTS);
+}
+static void prefs_fill(void) {
+	int sel = list.sel; char t[96];
+	list.n = 0;
+	int ci = 0; for (int i = 0; i < 4; i++) if (cps_steps[i] == prefs.cps) ci = i;
+	snprintf(t, sizeof t, "Text speed:  < %s >", cps_names[ci]); list_add(t, 1);
+	snprintf(t, sizeof t, "Auto-forward:  < %s >", afm_names[prefs.afm & 3]); list_add(t, 2);
+	snprintf(t, sizeof t, "Music volume:  < %d%% >", prefs.music); list_add(t, 3);
+	snprintf(t, sizeof t, "Sound volume:  < %d%% >", prefs.sfx); list_add(t, 4);
+	snprintf(t, sizeof t, "Voice volume:  < %d%% >", prefs.voice); list_add(t, 5);
+	if (nfvar) { static const char *const tsn[3] = { "Small", "Normal", "Large" }; snprintf(t, sizeof t, "Text size:  < %s >", tsn[prefs.textsize % 3]); list_add(t, 7); }
+	list_add("Back", 0);
+	list.sel = sel;
+}
+static void open_prefs(int back) { back_state = back; list_reset(40); prefs_fill(); set_state(ST_PREFS); }
+static void prefs_change(int v, int d) {
+	int *vol = v == 3 ? &prefs.music : v == 4 ? &prefs.sfx : v == 5 ? &prefs.voice : NULL;
+	if (v == 1) { int ci = 0; for (int i = 0; i < 4; i++) if (cps_steps[i] == prefs.cps) ci = i; ci = (ci + 4 - d) % 4; prefs.cps = cps_steps[ci]; }
+	else if (v == 2) prefs.afm = (prefs.afm + 4 + d) % 4;
+	else if (vol) { *vol += d * 10; if (*vol < 0) *vol = 0; if (*vol > 100) *vol = 100; }
+	else if (v == 7) { prefs.textsize = (prefs.textsize + 3 + d) % 3; apply_text_size(); }
+	apply_volumes(); prefs_fill();
+}
+static void go_back(void) {
+	if (back_state == ST_TITLE) open_title();
+	else if (back_state == ST_SYS) { int b = state; (void)b; state = back_state; open_sys(); }
+	else set_state(back_state);
+}
+
+/* ------------------------------------------------------------------------------------------------ transitions */
+static void render_prev_to_snapshot(void) {
+	sceGuStart(GU_DIRECT, gu_list);
+	sceGuDrawBufferList(GU_PSM_8888, (void *)SNAP_OFF, BUF_W);
+	sceGuClearColor(0xFF000000); sceGuClear(GU_COLOR_BUFFER_BIT);
+	draw_scene(prev, nprev);
+	sceGuFinish(); sceGuSync(0, 0);
+}
+static void start_trans(int kind, int d1, int d2, int d3) {
+	frame_no++;
+	render_prev_to_snapshot();
+	{ static int nlog; if (nlog++ < 60) lr_printf("transstart", "kind=%d ms=%d/%d/%d prev=%d new=%d pc=%d", kind & 0xFF, d1, d2, d3, nprev, nshown, pc); }
+	tr_kind = kind & 0xFF; tr_color = ((unsigned)kind >> 8) | 0xFF000000; tr_d1 = d1; tr_d2 = d2; tr_d3 = d3; tr_start = now_ms();
+	tr_frames = 0; tr_us_sum = 0; tr_us_max = 0; tr_last_us = 0;
+	set_state(ST_TRANS);
+}
+static void end_trans(void) {
+	if (tr_frames > 1) {
+		unsigned avg = tr_us_sum / (tr_frames - 1);
+		if (tr_us_max > 25000) tr_slow_frames++;
+		if (tr_logged < 12 || tr_us_max > 25000) {
+			tr_logged++;
+			lr_printf("trans", "kind=%s ms=%d frames=%u avg_frame_us=%u max_frame_us=%u", tr_kind == 1 ? "dissolve" : tr_kind == 4 ? "shake" : tr_kind == 5 ? "move" : "fade",
+			          tr_kind == 1 || tr_kind == 4 || tr_kind == 5 ? tr_d1 : tr_d1 + tr_d2 + tr_d3, tr_frames, avg, tr_us_max);
+		}
+	}
+	interaction();
+	set_state(ST_RUN);
+}
+
+/* ------------------------------------------------------------------------------------------------ render */
+#include "skin.c"
+static int box_lines_unused;    /* say box height in lines (menus: just what the caption needs) */
+/* say box geometry: top y and height for box_lines lines (the game's textbox grows when our text needs more room) */
+static unsigned clip_lines;           /* say pages that did not fit the screen (should stay 0) */
+static int clip_seen = -1;
+static int box_h(void) {
+	int lh = LH(FD) > LH(say_font_cur) ? LH(FD) : LH(say_font_cur);
+	int need = box_lines * lh;
+	if (!skin.layout) return need + 12;
+	need += skin.dlg_y + 4;
+	return need > skin.tb_h ? need : skin.tb_h;
+}
+static int box_top(void) { int h = box_h(); return skin.layout ? gy + (gh - h) * skin.tb_ya / 1000 : SCR_H - h; }
+/* the dialogue column for character c: font, left x, width, text alignment (permil) and top y */
+static SayCol say_col(int c, int by) {
+	SayCol k; const SayRow *r = say_row(c);
+	k.font = r && r->font >= 0 && r->font < 12 && fonts[r->font].n ? fsz(r->font) : FD;
+	k.x = skin.layout ? gx + skin.dlg_x : 16; k.w = say_wrap_w; k.y = skin.layout ? by + skin.dlg_y : by + 6;
+	k.align = skin.layout ? skin.dlg_xa : 0;
+	k.color = skin.layout ? skin.text_col | 0xFF000000 : 0xFFFFFFFF;
+	if (r) {
+		if (r->align >= 0) k.align = r->align;
+		if (r->color) k.color = r->color | 0xFF000000;
+		if (r->y != -99999) { k.y = by + r->y; if (k.y < gy + 2) k.y = gy + 2; }
+		if (r->x != -99999) { k.x = gx + r->x; if (r->w > 0) k.w = r->w; if (k.x + k.w > gx + gw - 4) k.x = gx + gw - 4 - k.w; if (k.x < 4) k.x = 4; }
+	}
+	return k;
+}
+static float col_x(const SayCol *k, const char *a, const char *b) {
+	return k->align ? k->x + (k->w - text_w(&fonts[k->font], a, b)) * k->align / 1000.f : k->x;
+}
+static void draw_box_bg(int by, int bh) {
+	if (skin.layout && skin.textbox < 0) return;          /* the game's say window has no background */
+	if (skin.textbox >= 0) {
+		FileRec *f = &files[skin.textbox]; float w = f->ow;
+		draw_image_box(skin.textbox, gx + (gw - w) / 2, by, w, bh, 0xFFFFFFFF);
+	} else fill_rect(0, by, SCR_W, bh, 0xC8180E0E);
+}
+static void draw_box_str(int c, const char *t) {
+	int bh = box_h(), by = box_top();
+	draw_box_bg(by, bh);
+	SayCol k = say_col(-1, by);
+	const char *a[MAXLINES], *b[MAXLINES]; int n = wrap(k.font, t, k.w, a, b);
+	for (int i = 0; i < box_lines && i < n; i++) draw_line(k.font, col_x(&k, a[i], b[i]), k.y + i * LH(k.font), t, a[i], b[i], 0xFFFFC080, 1);
+}
+static void set_outline(int c, int who) {   /* outline for character c's dialogue (who=0) or name (who=1) */
+	text_outline = 0; text_outline_col = 0xFF000000;
+	const TxOutline *rows[2] = { ntxst > 0 ? &txst[0] : NULL, c >= 0 && c + 1 < ntxst ? &txst[c + 1] : NULL };
+	for (int i = 0; i < 2; i++) {
+		const TxOutline *r = rows[i]; if (!r) continue;
+		int sz = who ? r->who : r->what; if (sz == 255) continue;
+		text_outline = sz; text_outline_col = who ? r->who_col : r->what_col;
+	}
+}
+/* side image: the "side <image> <attrs>" entry best matching the character's last say attributes, bottom left */
+static void draw_side(int c) {
+	if (c < 0 || c >= nside || side[c][0] < 0 || side[c][0] >= ntag || side[c][1] < 0) return;
+	Tag *t = &tags[side[c][0]]; char key[96];
+	snprintf(key, sizeof key, "%s%s%s", str[side[c][1]], side_attr[c][0] ? " " : "", side_attr[c]);
+	int best = -1, bscore = -1;
+	for (int j = 0; j < t->n; j++) {
+		const char *a = str[t->e[j].attr];
+		if (!strcmp(a, key)) { best = j; break; }
+		if (strncmp(a, str[side[c][1]], strlen(str[side[c][1]]))) continue;
+		int sc = 0; char w[64]; const char *q = side_attr[c];
+		while (*q) { int l = 0; while (*q && *q != ' ' && l < 63) w[l++] = *q++; w[l] = 0; while (*q == ' ') q++; if (strstr(a, w)) sc++; }
+		if (sc > bscore) { bscore = sc; best = j; }
+	}
+	if (best < 0) return;
+	int f = t->e[best].file; FileRec *fr = &files[f];
+	if (fr->kind != 0) return;
+	Tex *tx = get_tex(f); if (!tx) return;
+	draw_tex(tx, gx + fr->ox, gy + gh - fr->oh + fr->oy, 1.f, 0xFFFFFFFF);
+}
+/* NVL mode: the page of nvl-character lines on a dark full-screen window; the newest one types */
+static void draw_nvl(void) {
+	fill_rect(0, 0, SCR_W, SCR_H, 0xB8000000);
+	int lh = LH(FD), y = 8, first = 0, wmax = SCR_W - 48;
+	int hts[24];
+	for (int i = 0; i < nvl_n; i++) {
+		static char tm[2048]; const char *a[MAXLINES], *b[MAXLINES]; int n = nlines;
+		if (i != nvl_n - 1) { expand(str[nvl_t[i]], tm, sizeof tm); n = wrap(FD, tm, wmax, a, b); }
+		hts[i] = n * lh + 4;
+	}
+	int tot = 0; for (int i = nvl_n - 1; i >= 0; i--) { if (tot + hts[i] > SCR_H - 16) { first = i + 1; break; } tot += hts[i]; }
+	for (int i = first; i < nvl_n; i++) {
+		int c = nvl_c[i]; set_outline(c, 0);
+		const char *nm = c >= 0 && c < nchar && chars[c].name >= 0 ? xs(chars[c].name) : "";
+		int nx = 16; if (*nm) { draw_text(FN, 16, y, nm, NULL, chars[c].color | 0xFF000000, 1); nx = 16; y += LH(FN); }
+		if (i == nvl_n - 1) {
+			const char *lim = state == ST_SAY ? say_lim() : say_buf + strlen(say_buf);
+			for (int l = 0; l < nlines; l++) {
+				if (ls[l] >= lim && !(ls[l] == lim && le[l] == lim)) break;
+				draw_line(FD, nx + 8, y + l * lh, say_buf, ls[l], le[l] < lim ? le[l] : lim, 0xFFFFFFFF, 1);
+			}
+			y += nlines * lh + 4;
+		} else {
+			static char t[2048]; const char *a[MAXLINES], *b[MAXLINES]; expand(str[nvl_t[i]], t, sizeof t);
+			int n = wrap(FD, t, wmax, a, b);
+			for (int l = 0; l < n; l++) draw_line(FD, nx + 8, y + l * lh, t, a[l], b[l], 0xFFE0E0E0, 1);
+			y += n * lh + 4;
+		}
+	}
+	text_outline = 0;
+}
+static void draw_box(int c, int text) {
+	if (c >= 0 && c < nchar && chars[c].nvl && text == say_text && nvl_n) { draw_nvl(); return; }
+	int bh = box_h(), by = box_top();
+	SayCol k = say_col(c, by); unsigned tc = k.color;
+	draw_box_bg(by, bh);
+	draw_side(c);
+	if (c >= 0 && c < nchar && chars[c].name >= 0) {
+		const char *nm = xs(chars[c].name);
+		if (*nm) {
+			set_outline(c, 1);
+			const SayRow *r = say_row(c); int fn = r && r->who_font >= 0 && r->who_font < 12 && fonts[r->who_font].n ? r->who_font : FN;
+			if (skin.layout) {
+				const int *bd = skin.nb; float tw = text_w(&fonts[fn], nm, NULL);
+				float w = skin.nb_w > tw + bd[0] + bd[2] ? skin.nb_w : tw + bd[0] + bd[2], h = LH(fn) + bd[1] + bd[3];
+				float x = gx + skin.name_x - w * skin.name_xa / 1000.f, y = by + skin.name_y;
+				if (y + h > by + skin.dlg_y && skin.name_y >= 0) y = by + skin.dlg_y - h;   /* keep it off the first line */
+				if (skin.namebox >= 0) draw_frame(skin.namebox, x, y, w, h, bd, 0xFFFFFFFF);
+				if (x < 2) x = 2; if (x + w > SCR_W - 2) x = SCR_W - 2 - w;
+				draw_text(fn, x + bd[0], y + bd[1], nm, NULL, chars[c].color | 0xFF000000, 1);
+			} else {
+				int nw = text_w(&fonts[FN], nm, NULL) + 16;
+				fill_rect(8, by - LH(FN) - 2, nw, LH(FN) + 2, 0xC8180E0E);
+				draw_text(FN, 16, by - LH(FN) + 1, nm, NULL, chars[c].color | 0xFF000000, 1);
+			}
+		}
+	}
+	set_outline(c, 0);
+	if (text == say_text && state != ST_MENU && (state == ST_SAY || back_state == ST_SAY)) {
+		const char *lim = state == ST_SAY ? say_lim() : say_buf + strlen(say_buf);
+		for (int i = 0; i < BOX_LINES && say_page * BOX_LINES + i < nlines; i++) {
+			int l = say_page * BOX_LINES + i;
+			if (ls[l] >= lim && !(ls[l] == lim && le[l] == lim)) break;
+			draw_line(k.font, col_x(&k, ls[l], le[l]), k.y + i * LH(k.font), say_buf, ls[l], le[l] < lim ? le[l] : lim, tc, 1);
+			if (k.y + (i + 1) * LH(k.font) > SCR_H + 2 && clip_seen != say_text * 64 + say_page) { clip_seen = say_text * 64 + say_page; clip_lines++; }
+		}
+		if ((lim >= page_end() || say_hold) && ((now_ms() / 400) & 1)) fill_rect(SCR_W - 16, by + bh - 10, 6, 6, tc);
+		if (prefs.afm) draw_text(FU, SCR_W - 50, by + 2, "Auto", NULL, 0xA0FFFFFF, 0);
+	} else if (text >= 0) {
+		const char *a[MAXLINES], *b[MAXLINES]; const char *t = xs(text); int n = wrap(k.font, t, k.w, a, b);
+		for (int i = 0; i < box_lines && i < n; i++) draw_line(k.font, col_x(&k, a[i], b[i]), k.y + i * LH(k.font), t, a[i], b[i], tc, 1);
+	}
+	text_outline = 0;
+}
+static int list_trunc;   /* the selected item did not fit its button */
+static void draw_text_fit(int fi, float x, float y, const char *t, int maxw, unsigned color) {
+	const char *e = t, *q = t; int w = 0, ell = text_w(&fonts[fi], "...", NULL);
+	if (text_w(&fonts[fi], t, NULL) <= maxw) { draw_text(fi, x, y, t, NULL, color, 1); return; }
+	while (*q) { const char *c0 = q; const Glyph *g = glyph(&fonts[fi], utf8(&q)); w += g ? g->adv : 0; if (w + ell > maxw) { e = c0; break; } e = q; }
+	draw_text(fi, x, y, t, e, color, 1);
+	draw_text(fi, x + text_w(&fonts[fi], t, e), y, "...", NULL, color, 1);
+}
+/* lists: title / system menu / slots / preferences. With the game's GUI: text buttons in its menu font and
+ * idle/hover colours at gui.navigation_xpos (the template's navigation column); else boxed buttons. */
+static void draw_list(void) {
+	int themed = skin.layout || skin.ch_idle >= 0;
+	int ih = LH(FU) + (themed ? 4 : 6), gap = themed ? 2 : 3, n = list.n;
+	int top = list.top >= 0 ? list.top : 4;
+	int rows = (SCR_H - 4 - top) / (ih + gap); if (rows < 1) rows = 1;
+	int first = 0;
+	if (n > rows) { first = list.sel - rows / 2; if (first < 0) first = 0; if (first > n - rows) first = n - rows; }
+	int shown_n = n < rows ? n : rows, y = top;
+	list_trunc = 0;
+	if (themed && list.top >= 100) {                   /* title: centred vertically like the template's navigation */
+		int th = shown_n * (ih + gap); y = gy + (gh - th) / 2; if (y < 4) y = 4;
+	}
+	for (int i = first; i < first + shown_n; i++) {
+		const char *t = list.text[i];
+		int w = text_w(&fonts[FU], t, NULL), bw = 300, x = (SCR_W - bw) / 2;
+		if (themed) {
+			int nx = gx + skin.nav_x; if (nx + w > SCR_W - 8) nx = SCR_W - 8 - w; if (nx < 8) nx = 8;
+			if (list.top < 100) nx = 24;                   /* game menus: a left column under the heading */
+			int sel = i == list.sel; unsigned c = sel ? skin.hover_col | 0xFF000000 : skin.idle_col | 0xFF000000;
+			if (sel) { fill_rect(nx - 6, y - 1, w + 12, ih, 0x60000000); focus_ring(nx - 6, y - 1, w + 12, ih); }
+			draw_text_fit(FU, nx, y + 1, t, SCR_W - nx - 8, c);
+		} else {
+			if (i == list.sel) fill_rect(x - 2, y - 2, bw + 4, ih + 4, 0xFFFFFFFF);    /* focus ring */
+			fill_rect(x, y, bw, ih, i == list.sel ? 0xF0B07838 : 0xD0201010);
+			int tw = w > bw - 20 ? bw - 20 : w;
+			draw_text_fit(FU, (SCR_W - tw) / 2, y + 3, t, bw - 20, i == list.sel ? 0xFFFFFFFF : 0xFFD0D0D0);
+		}
+		y += ih + gap;
+	}
+	if (n > rows) {                       /* scroll bar */
+		int th = shown_n * (ih + gap) - gap, bh = th * rows / n; if (bh < 8) bh = 8;
+		fill_rect(SCR_W - 30, top, 4, th, 0x60FFFFFF);
+		fill_rect(SCR_W - 30, top + (th - bh) * first / (n - rows), 4, bh, 0xFFFFFFFF);
+	}
+}
+
+/* script choice menus: rows (wrapped to 2 lines), scrolling with a bar when they do not fit; the say box below
+ * only when the menu has a caption line. With the game's GUI: its choice_idle/hover Frames, width and colours. */
+static void draw_choices(int caption) {
+	int themed = skin.ch_idle >= 0;
+	int lh = LH(FC), gap = themed ? (skin.ch_sp > 2 ? skin.ch_sp : 2) : 3, n = list.n;
+	int pad_t = themed ? skin.chb[1] : 3, pad_b = themed ? skin.chb[3] : 3;
+	int bottom = caption ? box_top() - (skin.layout && skin.name_y < 0 ? -skin.name_y : LH(FN)) - 4 : SCR_H - 6, top = 6;
+	int rw = themed ? skin.ch_w : SCR_W - 28 - 8;
+	if (themed && rw < 300) rw = 300;
+	if (rw > SCR_W - 20) rw = SCR_W - 20;
+	int rx = (SCR_W - rw) / 2 - (themed ? 0 : 4), padl = themed ? skin.chb[0] : 10, padr = themed ? skin.chb[2] : 10;
+	if (themed && skin.choice_x >= 0) {            /* the game's choice screen places its column: keep its side of the screen */
+		int w = skin.choice_w; if (w < 220) w = 220; if (w > SCR_W - 16) w = SCR_W - 16;
+		int cx = gx + skin.choice_x + skin.choice_w / 2;         /* the column's centre in the game */
+		rw = w; rx = cx - rw / 2; if (rx + rw > SCR_W - 10) rx = SCR_W - 10 - rw; if (rx < 6) rx = 6;
+		if (padl < 6) padl = 6; if (padr < 6) padr = 6;
+	}
+	int maxw = rw - padl - padr;
+	if (pad_t < 2) pad_t = 2; if (pad_b < 3) pad_b = 3;
+	/* every row laid out once, in full, with the same metrics focused or not (focus = highlight only) */
+	static const char *a[16][MAXLINES], *b[16][MAXLINES]; static int nl[16];
+	int hgt[16], avail = bottom - top;
+	for (int i = 0; i < n; i++) {
+		nl[i] = wrap(FC, list.text[i], maxw, a[i], b[i]); if (nl[i] < 1) nl[i] = 1;
+		int maxl = (avail - pad_t - pad_b) / lh; if (maxl < 1) maxl = 1;
+		int full = nl[i];
+		if (nl[i] > maxl) nl[i] = maxl;                     /* a row never taller than the panel */
+		{   /* check: the drawn lines reach the end of the option's text (counted in lastrun as choice_cut) */
+			const char *e = b[i][nl[i] - 1]; while (*e == ' ' || *e == '\n' || *e == MK) { if (*e == MK) e = mk_step(e, NULL); else e++; }
+			if ((*e || full != nl[i]) && choice_cut_seen != list.val[i]) { choice_cut_seen = list.val[i]; choice_cut++; lr_printf("warn", "choice text not fully shown (%d of %d lines): %.40s", nl[i], full, list.text[i]); }
+		}
+		hgt[i] = nl[i] * lh + pad_t + pad_b;
+	}
+	int all = 0; for (int i = 0; i < n; i++) all += hgt[i] + gap;
+	all -= gap;
+	/* scroll window: moves only when the focus would leave it; the focused row is always wholly inside */
+	if (choice_first > list.sel) choice_first = list.sel;
+	if (choice_first < 0 || choice_first >= n) choice_first = 0;
+	for (;;) {
+		int h = 0; for (int i = choice_first; i <= list.sel; i++) h += hgt[i] + (i > choice_first ? gap : 0);
+		if (h <= avail || choice_first >= list.sel) break;
+		choice_first++;
+	}
+	int first = choice_first, last = first, used = 0;
+	while (last < n && used + hgt[last] <= avail) used += hgt[last++] + gap;
+	if (last <= list.sel) last = list.sel + 1;
+	int scrolling = first > 0 || last < n;
+	int panel_h = scrolling ? avail : all;                  /* stable: the whole menu, or the whole space */
+	if (!scrolling) top += (avail - all) / 2;               /* everything fits: centre */
+	if (!themed) fill_rect(rx - 6, top - 4, rw + 12 + 8, panel_h + 8, 0xF00C0808);          /* opaque panel */
+	if (themed && skin.choice_bd >= 0) draw_image_box(skin.choice_bd, gx, gy, gw, gh, 0xFFFFFFFF);   /* the game's backdrop */
+	if (themed && !(skin.chb[0] | skin.chb[1] | skin.chb[2] | skin.chb[3]))       /* borderless text buttons: a subtle panel for contrast */
+		fill_rect(rx - 4, top - 3, rw + 8, panel_h + 6, 0x80000000);
+	int y = top;
+	list_trunc = 0;
+	for (int i = first; i < last; i++) {
+		int sel = i == list.sel;
+		unsigned tc = themed ? (sel ? skin.ch_hover_col : skin.ch_idle_col) | 0xFF000000 : sel ? 0xFFFFFFFF : 0xFFD8D0D0;
+		if (themed) {
+			draw_frame(sel && skin.ch_hover >= 0 ? skin.ch_hover : skin.ch_idle, rx, y, rw, hgt[i], skin.chb, 0xFFFFFFFF);
+			if (sel) focus_ring(rx, y, rw, hgt[i]);
+		} else {
+			fill_rect(rx, y, rw, hgt[i], sel ? 0xFFB07838 : 0xFF2A1C1C);
+			if (sel) fill_rect(rx, y, 3, hgt[i], 0xFFFFFFFF);
+		}
+		for (int k = 0; k < nl[i]; k++) {
+			float tx = rx + padl;
+			if (themed && skin.ch_xa) tx += (maxw - text_w(&fonts[FC], a[i][k], b[i][k])) * skin.ch_xa / 1000.f;
+			draw_line(FC, tx, y + pad_t + k * lh, list.text[i], a[i][k], b[i][k], tc, !themed);
+		}
+		y += hgt[i] + gap;
+	}
+	if (scrolling) {                     /* scroll bar + arrows */
+		int bx = SCR_W - 8, th = panel_h, shown_n = last - first, bh = th * shown_n / n; if (bh < 10) bh = 10;
+		fill_rect(bx, top, 4, th, 0x60FFFFFF);
+		fill_rect(bx, top + (n > shown_n ? (th - bh) * first / (n - shown_n) : 0), 4, bh, 0xFFFFFFFF);
+		if (first > 0) draw_text(FU, bx - 2, top - 6, "^", NULL, 0xFFFFFFFF, 1);
+		if (last < n) draw_text(FU, bx - 1, top + th - 10, "v", NULL, 0xFFFFFFFF, 1);
+	}
+}
+static void draw_history(void) {
+	fill_rect(0, 0, SCR_W, SCR_H, 0xE0100808);
+	draw_text(1, 12, 4, "History  (Up/Down scroll, Circle back)", NULL, 0xFFFFFFFF, 1);
+	int y = SCR_H - 8, lh = fonts[0].size + 4;
+	for (int k = hist_scroll; k < nhist && y > 26; k++) {
+		int e = (hist_head - 1 - k + HIST * 2) % HIST;
+		static char t[2048]; const char *a[MAXLINES], *b[MAXLINES];
+		expand(str[hist[e].text], t, sizeof t);
+		int n = wrap(0, t, SCR_W - 40, a, b);
+		const char *nm = hist[e].c >= 0 && hist[e].c < nchar && chars[hist[e].c].name >= 0 ? xs(chars[hist[e].c].name) : "";
+		int h = n * lh + (*nm ? lh : 0) + 6;
+		y -= h;
+		if (y < 26) break;
+		int yy = y;
+		if (*nm) { draw_text(1, 16, yy, nm, NULL, chars[hist[e].c].color | 0xFF000000, 1); yy += lh; }
+		for (int i = 0; i < n; i++) draw_line(0, 24, yy + i * lh, t, a[i], b[i], 0xFFE0E0E0, 1);
+	}
+}
+
+static void render(void) {
+	frame_no++;
+	void *buf = pspurp_flip_next_draw(&flip);
+	sceGuStart(GU_DIRECT, gu_list);
+	sceGuDrawBufferList(GU_PSM_8888, pspurp_flip_vram_off(buf), BUF_W);
+	sceGuClearColor(0xFF000000); sceGuClear(GU_COLOR_BUFFER_BIT);
+	int over = state == ST_SYS || state == ST_SLOTS || state == ST_PREFS || state == ST_HISTORY;
+	int title = state == ST_TITLE || (over && back_state == ST_TITLE);
+	if (title) {
+		if (mm_bg >= 0 && (files[mm_bg].kind == 5 || files[mm_bg].kind == 6)) draw_movie_file(mm_bg, gx, gy, (float)gw / files[mm_bg].ow, 0xFFFFFFFF, 0);
+		else if (mm_bg >= 0) { Tex *t = get_tex(mm_bg); if (t) draw_tex(t, gx, gy, (float)gw / files[mm_bg].ow, 0xFFFFFFFF); }
+		const char *nm = str[game_name];
+		if (skin.ov_main >= 0) draw_image_box(skin.ov_main, gx, gy, gw, gh, 0xFFFFFFFF);
+		if (mm_bg < 0) draw_text(FN, (SCR_W - text_w(&fonts[FN], nm, NULL)) / 2, 40, nm, NULL, 0xFFFFFFFF, 1);
+		if (state == ST_TITLE) { if (scr_title_on) scr_draw(); else draw_list(); }
+	} else {
+		int cut = cut_file >= 0 && (state == ST_MOVIE || (over && back_state == ST_MOVIE));
+		if (cut) {                           /* cutscene: letterboxed, aspect kept */
+			FileRec *fr = &files[cut_file]; float z = (float)SCR_W / fr->ow; if (fr->oh * z > SCR_H) z = (float)SCR_H / fr->oh;
+			movie_want = cut_file;
+			draw_movie_file(cut_file, (SCR_W - fr->ow * z) / 2, (SCR_H - fr->oh * z) / 2, z, 0xFFFFFFFF, 0);
+		} else {
+			if (state == ST_TRANS && tr_kind == 5) { unsigned e = now_ms() - tr_start; move_t = tr_d1 > 0 ? (float)e / tr_d1 : 1; if (move_t > 1) move_t = 1; move_warp = tr_d2; }
+			if (state == ST_TRANS && tr_kind == 4) {    /* shake: 100 ms period, the amplitude dies out over the duration */
+				unsigned e = now_ms() - tr_start; float k = tr_d1 > 0 ? 1.f - (float)e / tr_d1 : 0; if (k < 0) k = 0;
+				float w = sinf((float)e * 6.2832f / 100.f) * (0.5f + 0.5f * k);
+				shake_x = tr_d2 * w; shake_y = tr_d3 * w;
+			}
+			draw_scene(shown, nshown); shake_x = shake_y = 0; scr_draw();
+		}
+		move_t = 1;
+		if (state == ST_TRANS && tr_kind != 4 && tr_kind != 5) {
+			unsigned e = now_ms() - tr_start;
+			if (tr_kind == 1) {
+				int a = tr_d1 > 0 ? 255 - (int)(e * 255 / tr_d1) : 0; if (a < 0) a = 0;
+				blit_rgb = 1; blit((void *)(0x04000000 + SNAP_OFF), GU_PSM_8888, SCR_W, SCR_H, BUF_W, 0, 0, SCR_W, SCR_H, (unsigned)a << 24 | 0xFFFFFF, 0); blit_rgb = 0;   /* VRAM alpha = stencil: use the vertex alpha */
+			} else {
+				if (e < (unsigned)tr_d1) {
+					blit_rgb = 1; blit((void *)(0x04000000 + SNAP_OFF), GU_PSM_8888, SCR_W, SCR_H, BUF_W, 0, 0, SCR_W, SCR_H, 0xFFFFFFFF, 0); blit_rgb = 0;   /* VRAM alpha = stencil: use the vertex alpha */
+					fill_rect(0, 0, SCR_W, SCR_H, (tr_color & 0xFFFFFF) | (unsigned)(e * 255 / (tr_d1 ? tr_d1 : 1)) << 24);
+				} else if (e < (unsigned)(tr_d1 + tr_d2)) fill_rect(0, 0, SCR_W, SCR_H, tr_color);
+				else { int a = tr_d3 > 0 ? 255 - (int)((e - tr_d1 - tr_d2) * 255 / tr_d3) : 0; if (a < 0) a = 0; fill_rect(0, 0, SCR_W, SCR_H, (tr_color & 0xFFFFFF) | (unsigned)a << 24); }
+			}
+		}
+		int st = over ? back_state : state;
+		if (over && back_state == ST_SYS) st = ST_SAY;
+		if (st == ST_SAY && !(box_hidden && state == ST_SAY)) draw_box(say_char, say_text);
+		if (st == ST_MENU) {
+			int cap = menu_caption >= 0 && *xs(menu_caption);
+			if (state == ST_MENU) {              /* caption box only as tall as its text: more room for the choices */
+				const char *a2[MAXLINES], *b2[MAXLINES];
+				int nlc = cap ? wrap(FD, xs(menu_caption), say_wrap_w, a2, b2) : 1;     /* the caption alone: stable per menu */
+				box_lines = nlc < 1 ? 1 : nlc > BOX_LINES ? BOX_LINES : nlc;
+			}
+			if (state == ST_MENU) draw_choices(cap);
+			if (state == ST_MENU && list_trunc) draw_box_str(-1, list.text[list.sel]);
+			else if (cap) draw_box(menu_caption_char, menu_caption);
+			box_lines = BOX_LINES;
+		}
+		if (state == ST_END) { const char *t = "The End"; draw_text(FN, (SCR_W - text_w(&fonts[FN], t, NULL)) / 2, 120, t, NULL, 0xFFFFFFFF, 1); }
+	}
+	if (state == ST_SYS || state == ST_SLOTS || state == ST_PREFS) {
+		if (skin.gm_bg >= 0) {                /* the game's game_menu background + overlay */
+			draw_image_box(skin.gm_bg, gx, gy, gw, gh, 0xFFFFFFFF);
+			if (skin.ov_game >= 0) draw_image_box(skin.ov_game, gx, gy, gw, gh, 0xFFFFFFFF);
+		} else fill_rect(0, 0, SCR_W, SCR_H, 0x90000000);
+		const char *h = state == ST_SYS ? "Menu" : state == ST_PREFS ? "Preferences  (Left/Right change)" : slots_saving ? "Save" : "Load";
+		draw_text(FN, 16, 6, h, NULL, skin.gm_bg >= 0 ? skin.accent | 0xFF000000 : 0xFFFFFFFF, 1);
+		draw_list();
+	}
+	if (state == ST_HISTORY) draw_history();
+	sceGuFinish(); sceGuSync(0, 0);
+	pspurp_flip_present(&flip, buf);
+	movie_sync();
+	if (state == ST_TRANS) {
+		unsigned t = now_us();
+		if (tr_last_us) { unsigned d = t - tr_last_us; tr_us_sum += d; if (d > tr_us_max) tr_us_max = d; }
+		tr_last_us = t; tr_frames++;
+	}
+}
+
+/* ------------------------------------------------------------------------------------------------ input */
+static unsigned pad_now, pad_prev, rep_t;
+static int pressed(unsigned b) { return (pad_now & b) && !(pad_prev & b); }
+static void list_nav(void) {
+	if (!list.n) return;
+	if (pressed(PSP_CTRL_UP)) list.sel = (list.sel + list.n - 1) % list.n;
+	if (pressed(PSP_CTRL_DOWN)) list.sel = (list.sel + 1) % list.n;
+}
+
+#include "screen.c"
+
+#ifdef VN_SUSPEND_TEST
+/* debug build: L + R + Select = a fake sleep (audio files closed, 1.5 s parked, then the resume path) */
+static void fake_suspend(void) {
+	lr_line("note", "SUSPEND_TEST: fake sleep");
+	vn_suspending = 1;
+	sceKernelDelayThread(1500000);
+	vn_suspending = 0; vn_resume_gen++;
+	lr_printf("note", "SUSPEND_TEST: resumed (reopens=%u)", vn_audio_stats.reopens);
+}
+#endif
+
+static void end_cutscene(void) {
+	cut_file = -1;
+	if (cut_stopm && cut_music.valid && cut_music.kind != VN_STOP) { MusicReq r = cut_music; r.kind = VN_PLAY; r.fi = 300; music_do(&r); }
+	set_state(ST_RUN); run();
+}
+
+/* ---- persistent data: persistent.* variables live in <game>/saves/persistent.bin (by name, so they survive a
+ * reconversion), are not reset by Start and not overwritten by loading a save */
+static void pers_save(void) {
+	char p[320], pt[320]; snprintf(p, sizeof p, "%s/persistent.bin", save_dir); snprintf(pt, sizeof pt, "%s/persistent.tmp", save_dir);
+	SceUID f = sceIoOpen(pt, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+	pers_dirty = 0;
+	if (f < 0) return;
+	sceIoWrite(f, "RPS1", 4);
+	for (int i = 0; i < nvar; i++) {
+		if (!is_pers[i] || var_str[i] >= 2) continue;      /* list values stay with the saves */
+		const char *nm = str[var_name[i]]; unsigned char l = (unsigned char)strlen(nm), t = var_str[i];
+		sceIoWrite(f, &l, 1); sceIoWrite(f, nm, l); sceIoWrite(f, &t, 1);
+		if (t) { const char *v = str[vars[i] >= 0 && vars[i] < nstr ? vars[i] : nstr]; unsigned short vl = (unsigned short)strlen(v); sceIoWrite(f, &vl, 2); sceIoWrite(f, v, vl); }
+		else sceIoWrite(f, &vars[i], 4);
+	}
+	sceIoClose(f);
+	sceIoRemove(p); sceIoRename(pt, p);            /* a power loss never leaves a half-written file */
+}
+static void pers_load(void) {
+	is_pers = calloc(nvar + 1, 1);
+	for (int i = 0; i < nvar; i++) is_pers[i] = !strncmp(str[var_name[i]], "persistent.", 11);
+	char p[320]; int len; snprintf(p, sizeof p, "%s/persistent.bin", save_dir);
+	unsigned char *b = slurp(p, &len), *q = b;
+	if (!b || len < 4 || memcmp(b, "RPS1", 4)) { free(b); return; }
+	q += 4; int n = 0;
+	unsigned char *end = b + len;
+	while (q < end) {
+		unsigned char l = *q++; char nm[256];
+		if (q + l + 1 > end) break;
+		memcpy(nm, q, l); nm[l] = 0; q += l;
+		unsigned char t = *q++; int iv = 0, sid = -1;
+		if (t ? q + 2 > end : q + 4 > end) break;
+		if (t) { unsigned short vl; memcpy(&vl, q, 2); q += 2; if (q + vl > end) break; for (int k = 0; k < nstr; k++) if (strlen(str[k]) == vl && !memcmp(str[k], q, vl)) { sid = k; break; } q += vl; }
+		else { memcpy(&iv, q, 4); q += 4; }
+		for (int i = 0; i < nvar; i++) if (is_pers[i] && !strcmp(str[var_name[i]], nm)) {
+			if (t && sid >= 0) { vars[i] = var_init[i] = sid; var_str[i] = var_str_init[i] = 1; }
+			else if (!t) { vars[i] = var_init[i] = iv; var_str[i] = var_str_init[i] = 0; }
+			n++;
+		}
+	}
+	free(b);
+	lr_printf("persistent", "%d values", n);
+}
+
+/* debug.txt flag 1024: a watchdog thread logs where the main thread is every 5 s (finds hangs) */
+static volatile int wd_where;
+static int watchdog_main(SceSize a, void *b) {
+	(void)a; (void)b; unsigned last = 0;
+	for (;;) { sceKernelDelayThread(5000000); lr_printf("watchdog", "frame=%u state=%d pc=%d where=%d lq=%d,%d,%d,%d", frame_no, state, pc, wd_where, lq_state[0], lq_state[1], lq_state[2], lq_state[3]); if (frame_no == last) lr_line("watchdog", "main thread not drawing"); last = frame_no; }
+	return 0;
+}
+
+static void begin_game(void) {
+	for (int i = 0; i < nvar; i++) if (!is_pers || !is_pers[i]) { if (var_str_init[i] >= 2) var_list_reset(i); else { vars[i] = var_init[i]; var_str[i] = var_str_init[i]; } }
+	scr_reset();
+	sp = 0; nshown = nprev = 0; pc = start_pc; nhist = 0; box_hidden = 0; voice_n = 0; nvl_n = 0; cam_prog = -1;
+	music_request(VN_STOP, NULL, 0, 0, 500, 0);
+	lr_milestone("start");
+	if (debug_flags & 512) vn_audio_dump(game_dir, 30);          /* debug: 30 s of raw PCM dumps from the start */
+	set_state(ST_RUN); run();
+}
+
+static void update(void) {
+	SceCtrlData pad; sceCtrlPeekBufferPositive(&pad, 1);
+	pspurp_remote_apply(&pad);
+	pad_prev = pad_now; pad_now = pad.Buttons;
+	unsigned quit = PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER | PSP_CTRL_START;
+	if ((pad_now & quit) == quit) { exit_requested = 1; return; }
+#ifdef VN_SUSPEND_TEST
+	unsigned fs = PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER | PSP_CTRL_SELECT;
+	if ((pad_now & fs) == fs && (pad_prev & fs) != fs) { fake_suspend(); return; }
+#endif
+	int in_game = state == ST_SAY || state == ST_PAUSE || state == ST_TRANS || state == ST_RUN || state == ST_MENU || state == ST_MOVIE;
+	int was_skipping = skipping;
+	skipping = ((pad_now & PSP_CTRL_RTRIGGER) && !(pad_now & PSP_CTRL_LTRIGGER) && in_game) || (autoplay_skip && in_game);
+	if (was_skipping && !skipping) music_pending_tick();
+	music_pending_tick();
+	if (pers_dirty && (state == ST_SAY || state == ST_MENU || state == ST_TITLE || state == ST_END)) pers_save();
+	for (int c = 0; c < VN_CLIPS; c++) if (clip_queue[c] >= 0 && !vn_clip_busy(c)) { int f = clip_queue[c]; clip_queue[c] = -1; sound_play(c, f, 0); }
+	if (scr_input()) return;                               /* screen.c: timers, keys, focus */
+	int adv = pressed(PSP_CTRL_CROSS) || skipping;
+	unsigned el = now_ms() - state_since;
+	if (autoplay_ms && el >= (unsigned)autoplay_ms) adv = 1;
+	switch (state) {
+	case ST_RUN: run(); break;
+	case ST_SAY:
+		if (pressed(PSP_CTRL_START)) { open_sys(); break; }
+		if (pressed(PSP_CTRL_LTRIGGER)) { back_state = ST_SAY; hist_scroll = 0; set_state(ST_HISTORY); break; }
+		if (box_hidden) { if (pad_now & ~pad_prev & 0xF3F9) box_hidden = 0; break; }
+		if (pressed(PSP_CTRL_CIRCLE)) { box_hidden = 1; break; }
+		{
+			const char *lim = say_lim(), *pe = page_end();
+			int shown_all = lim >= pe, more_pages = (say_page + 1) * BOX_LINES < nlines;
+			if (say_hold && say_hold != say_hold_seen) { say_hold_seen = say_hold; say_hold_since = now_ms(); }
+			if (say_hold && !shown_all && say_hold_ms > 0 && now_ms() - say_hold_since >= (unsigned)say_hold_ms) {   /* {w=t} */
+				say_seg = mk_step(say_hold, NULL); say_start = now_ms(); break;
+			}
+			if (!adv && shown_all && !more_pages && say_has('n')) adv = 1;                    /* {nw} */
+			if (!adv && prefs.afm && (shown_all || say_hold) && !vn_stream_playing(VN_VOICE)) {
+				static const int base[4] = { 0, 3000, 1800, 900 };
+				int nch = 0; for (const char *q = say_seg; q < lim && *q;) { if (*q == MK) { q = mk_step(q, NULL); continue; } utf8(&q); nch++; }
+				unsigned wait = base[prefs.afm & 3] + (unsigned)nch * (prefs.afm == 1 ? 40 : prefs.afm == 2 ? 25 : 12);
+				if (now_ms() - say_start >= (prefs.cps ? (unsigned)nch * 1000 / prefs.cps : 0) + wait) adv = 1;
+			}
+			if (adv && el > 100) {
+				if (!shown_all && !skipping) {
+					if (say_hold) { say_seg = mk_step(say_hold, NULL); say_start = now_ms(); }   /* past {w} */
+					else say_start = now_ms() - (1u << 24);                                   /* finish typing (up to a {w}) */
+					break;
+				}
+				if (more_pages) { say_page++; say_seg = ls[say_page * BOX_LINES]; say_hold_seen = NULL; state_since = say_start = now_ms(); }
+				else { set_state(ST_RUN); run(); }
+			}
+		}
+		break;
+	case ST_PAUSE:
+		if (pressed(PSP_CTRL_START)) { open_sys(); break; }
+		if ((pause_click ? adv : (adv || now_ms() >= pause_until)) && el > 50) { set_state(ST_RUN); run(); }
+		break;
+	case ST_TRANS:
+		if (pressed(PSP_CTRL_CROSS) || skipping || now_ms() - tr_start >= (unsigned)(tr_kind == 1 || tr_kind == 4 || tr_kind == 5 ? tr_d1 : tr_d1 + tr_d2 + tr_d3)) { end_trans(); run(); }   /* autoplay never cuts a transition */
+		break;
+	case ST_MENU:
+		if (pressed(PSP_CTRL_START)) { open_sys(); break; }
+		list_nav();
+		if ((pressed(PSP_CTRL_CROSS) || (autoplay_ms && el >= (unsigned)autoplay_ms)) && list.n) {
+			lr_printf("choice", "%d: %s", list.sel, list.text[list.sel]);
+			pc = list.val[list.sel]; set_state(ST_RUN); run();
+		}
+		break;
+	case ST_TITLE:
+		list_nav();
+		if (pressed(PSP_CTRL_CROSS) || (autoplay_ms && el >= 1500)) {
+			int v = list.val[list.sel];
+			if (v == 1 || autoplay_ms) begin_game();
+			else if (v == 2) open_slots(0, ST_TITLE);
+			else if (v == 3) open_prefs(ST_TITLE);
+			else exit_requested = 1;
+		}
+		break;
+	case ST_SYS:
+		list_nav();
+		if (pressed(PSP_CTRL_CIRCLE) || pressed(PSP_CTRL_START)) { set_state(back_state); break; }
+		if (pressed(PSP_CTRL_CROSS)) {
+			int v = list.val[list.sel], back = back_state;
+			if (v == 0) set_state(back);
+			else if (v == 1) open_slots(1, back);
+			else if (v == 2) open_slots(0, back);
+			else if (v == 5) { hist_scroll = 0; set_state(ST_HISTORY); }
+			else if (v == 6) open_prefs(back);
+			else if (v == 3) open_title();
+			else exit_requested = 1;
+		}
+		break;
+	case ST_SLOTS:
+		list_nav();
+		if (pressed(PSP_CTRL_CIRCLE)) { go_back(); break; }
+		if (pressed(PSP_CTRL_CROSS)) {
+			int v = list.val[list.sel], back = back_state;
+			if (v == 0) go_back();
+			else if (slots_saving) { save_game(v); int keep = list.sel; open_slots(1, back); list.sel = keep; }
+			else if (load_game(v) < 0) lr_printf("warn", "slot %d empty or from another script", v);
+		}
+		break;
+	case ST_PREFS:
+		list_nav();
+		if (pressed(PSP_CTRL_LEFT)) prefs_change(list.val[list.sel], -1);
+		if (pressed(PSP_CTRL_RIGHT) || (pressed(PSP_CTRL_CROSS) && list.val[list.sel])) prefs_change(list.val[list.sel], 1);
+		if (pressed(PSP_CTRL_CIRCLE) || (pressed(PSP_CTRL_CROSS) && !list.val[list.sel])) { prefs_save(); go_back(); }
+		break;
+	case ST_HISTORY:
+		if (pressed(PSP_CTRL_UP) && hist_scroll + 1 < nhist) hist_scroll++;
+		if (pressed(PSP_CTRL_DOWN) && hist_scroll > 0) hist_scroll--;
+		if (pressed(PSP_CTRL_CIRCLE) || pressed(PSP_CTRL_LTRIGGER) || pressed(PSP_CTRL_START)) set_state(back_state);
+		break;
+	case ST_MOVIE:
+		if (pressed(PSP_CTRL_START)) { open_sys(); break; }
+		if ((adv && el > 300) || (el > 1500 && movie_active == cut_file && vn_movie_state() != VN_MOVIE_PLAYING)) end_cutscene();
+		break;
+	case ST_END:
+		if (autoplay_ms && el > 2000) { exit_requested = 1; break; }
+		if (pressed(PSP_CTRL_CROSS) && el > 500) open_title();
+		break;
+	}
+	(void)rep_t;
+}
+
+/* ------------------------------------------------------------------------------------------------ boot / exit */
+static int exit_callback(int a, int b, void *c) { exit_requested = 1; return 0; }
+static volatile unsigned suspends;
+static int power_callback(int unknown, int flags, void *arg) {
+	if (flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY)) { if (!vn_suspending) suspends++; vn_suspending = 1; }
+	else if (flags & PSP_POWER_CB_RESUME_COMPLETE) { vn_suspending = 0; vn_resume_gen++; }
+	return 0;
+}
+static int callback_thread(SceSize args, void *argp) {
+	int cbid = sceKernelCreateCallback("vn exit", exit_callback, NULL);
+	sceKernelRegisterExitCallback(cbid);
+	int pcb = sceKernelCreateCallback("vn power", power_callback, NULL);
+	if (scePowerRegisterCallback(-1, pcb) < 0)
+		for (int slot = 0; slot < 16; slot++) if (scePowerRegisterCallback(slot, pcb) >= 0) break;
+	sceKernelSleepThreadCB();
+	return 0;
+}
+
+static void log_stats(const char *when) {
+	mem_sample();
+	lr_printf("stats", "%s heap_peak_kb=%u tex_kb=%u tex_peak_kb=%u budget_kb=%u textures=%d loads=%u preloads=%u avg_load_us=%u max_load_us=%u evictions=%u over_budget=%u misses=%u slow_trans=%u audio=[%s blocks=%u underruns=%u voice_underruns=%u max_dec_us=%u max_read_us=%u reopens=%u]",
+	          when, heap_peak / 1024, tex_bytes / 1024, tex_peak / 1024, tex_budget / 1024, ntex, tex_loads, preloads, tex_loads ? tex_load_us_total / tex_loads : 0,
+	          tex_load_us_max, tex_evictions, tex_over_budget, misses, tr_slow_frames,
+	          vn_audio_status(), vn_audio_stats.blocks, vn_audio_stats.underruns, vn_audio_stats.voice_underruns, vn_audio_stats.max_decode_us,
+	          vn_audio_stats.max_read_us, vn_audio_stats.reopens);
+	struct mallinfo mi = mallinfo();
+	lr_printf("heap", "%s in_use_kb=%u", when, (unsigned)mi.uordblks / 1024);
+	lr_printf("audiodbg", "%s | %s", vn_audio_debug(0), vn_audio_debug(1));
+	lr_printf("text", "%s clipped_pages=%u choice_cut=%u", when, clip_lines, choice_cut);
+	lr_printf("io", "%s reads=%u kb=%u avg_read_us=%u background_loads=%u max_background_us=%u", when, io_reads, io_bytes / 1024, io_reads ? io_us / io_reads : 0, lq_loads, lq_us_max);
+	if (nmovie) lr_printf("movie", "%s opens=%u frames=%u loops=%u late=%u max_decode_us=%u max_read_us=%u", when, vn_movie_stats.opens, vn_movie_stats.frames,
+	                      vn_movie_stats.loops, vn_movie_stats.late, vn_movie_stats.max_decode_us, vn_movie_stats.max_read_us);
+}
+
+static void leave(const char *reason) {
+	log_stats("exit");
+	if (pers_dirty) pers_save();
+	lr_exit(reason);
+	vn_movie_close();
+	vn_audio_shutdown();
+	lr_line("note", "audio stopped");
+	if (return_path[0]) {
+		static char err[256], tag[48];
+		snprintf(tag, sizeof tag, "pspurp-return=%s", reason);
+		const char *av[2] = { return_path, tag };
+		lr_leave(return_path);
+		psp_exec_eboot(return_path, 2, av, own_dir, err, sizeof err);
+		lr_printf("note", "chain-load failed: %s", err);
+	}
+	lr_leave(NULL);
+	sceKernelExitGame();
+	for (;;) sceKernelSleepThread();
+}
+
+static void fatal(const char *msg) {
+	lr_line("error", msg);
+	pspDebugScreenInit();
+	pspDebugScreenPrintf("\n Ren'Py player error:\n\n %s\n", msg);
+	for (int i = 0; i < 600 && !exit_requested; i++) sceDisplayWaitVblankStart();
+	leave("error");
+}
+void __wrap_exit(int code) { (void)code; leave("quit"); }
+void __wrap_abort(void) { fatal("abort() called"); }
+
+static void gu_init(void) {
+	sceGuInit();
+	sceGuStart(GU_DIRECT, gu_list);
+	sceGuDrawBuffer(GU_PSM_8888, (void *)0, BUF_W);
+	sceGuDispBuffer(SCR_W, SCR_H, (void *)FB_BYTES, BUF_W);
+	sceGuOffset(2048 - SCR_W / 2, 2048 - SCR_H / 2);
+	sceGuViewport(2048, 2048, SCR_W, SCR_H);
+	sceGuScissor(0, 0, SCR_W, SCR_H);
+	sceGuEnable(GU_SCISSOR_TEST);
+	sceGuDisable(GU_DEPTH_TEST);
+	sceGuEnable(GU_BLEND);
+	sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, 0, 0);
+	sceGuEnable(GU_TEXTURE_2D);
+	sceGuShadeModel(GU_FLAT);
+	sceGuClearColor(0xFF000000);
+	sceGuClear(GU_COLOR_BUFFER_BIT);
+	sceGuFinish(); sceGuSync(0, 0);
+	sceDisplayWaitVblankStart();
+	sceGuDisplay(GU_TRUE);
+	void *bufs[2] = { (void *)0x04000000, (void *)(0x04000000 + FB_BYTES) };
+	pspurp_flip_init(&flip, 2, bufs, BUF_W, PSP_DISPLAY_PIXEL_FORMAT_8888);
+}
+
+int main(int argc, char *argv[]) {
+	scePowerSetClockFrequency(333, 333, 166);
+	srand(sceKernelGetSystemTimeLow());
+	pspSdkDisableFPUExceptions();
+	lr_measure_heap_kb();
+	SceUID th = sceKernelCreateThread("vn callbacks", callback_thread, 0x11, 0x1000, PSP_THREAD_ATTR_USER, NULL);
+	if (th >= 0) sceKernelStartThread(th, 0, NULL);
+	if (argc > 0 && argv[0]) { snprintf(own_dir, sizeof own_dir, "%s", argv[0]); char *s = strrchr(own_dir, '/'); if (s) *s = 0; }
+	snprintf(game_dir, sizeof game_dir, "%s", own_dir);
+	/* argv[1] = game folder (PSPURP launcher); anything else (an XMB start has none, a dev reboot passes
+	 * "pspurp-return=...") means: the game is next to the EBOOT */
+	if (argc > 1 && argv[1] && argv[1][0] && !strchr(argv[1], '=')) {
+		if (strchr(argv[1], ':') || argv[1][0] == '/') snprintf(game_dir, sizeof game_dir, "%s", argv[1]);
+		else snprintf(game_dir, sizeof game_dir, "%s/%s", own_dir, argv[1]);
+		if (argc > 2 && argv[2] && argv[2][0] && strcmp(argv[2], "none")) snprintf(return_path, sizeof return_path, "%s", argv[2]);
+	}
+	{	/* a folder without game data: fall back to the EBOOT's own folder */
+		char t[320]; SceIoStat st;
+		snprintf(t, sizeof t, "%s/data.pak", game_dir);
+		int ok = sceIoGetstat(t, &st) >= 0;
+		if (!ok) { snprintf(t, sizeof t, "%s/script.bin", game_dir); ok = sceIoGetstat(t, &st) >= 0; }
+		if (!ok) snprintf(game_dir, sizeof game_dir, "%s", own_dir);
+	}
+	char lp[320]; snprintf(lp, sizeof lp, "%s/lastrun.log", game_dir);
+	const char *gname = strrchr(game_dir, '/');
+	lr_start(lp, "renpy", VN_VERSION, gname ? gname + 1 : game_dir, game_dir, return_path);
+	unsigned fr = (unsigned)sceKernelTotalFreeMemSize() / 1024;
+	lr_printf("mem", "free_kb=%u max_kb=%u heap_kb=%u", fr, (unsigned)sceKernelMaxFreeMemSize() / 1024, lr_heap_kb_value());
+	unsigned heap_kb = lr_heap_kb_value();
+	tex_budget = heap_kb > 40000 ? 16u << 20 : 6u << 20;          /* 64 MB model: 16 MB of textures, 32 MB: 6 MB */
+	{
+		char p[320]; int l; snprintf(p, sizeof p, "%s/autoplay.txt", game_dir); unsigned char *a = slurp(p, &l);
+		if (a) { autoplay_ms = atoi((char *)a); const char *sp2 = strchr((char *)a, ' '); autoplay_skip = sp2 ? atoi(sp2 + 1) : 0; free(a); }
+	}
+	snprintf(save_dir, sizeof save_dir, "%s/saves", game_dir);
+	sceIoMkdir(save_dir, 0777);
+	unsigned t0 = now_us();
+	pak_open();
+	lr_printf("data", "%s (%d members)", pak_file[0] ? pak_file : "loose files", npak);
+	load_script();
+	pers_load();
+	unsigned t1 = now_us();
+	load_font();
+	skin_init();
+	scr_load();
+	unsigned t2 = now_us();
+	mem_sample();
+	lr_printf("load", "script_us=%u script_bytes=%u strings=%d code_words=%d font_us=%u atlas=%dx%d heap_kb=%u budget_kb=%u", t1 - t0, script_bytes, nstr, ncode, t2 - t1,
+	          atlas_w, atlas_h, heap_peak / 1024, tex_budget / 1024);
+	gu_init();
+	loader_start();
+	{ char p[320]; int l; snprintf(p, sizeof p, "%s/debug.txt", game_dir); unsigned char *a = slurp(p, &l); if (a) { debug_flags = atoi((char *)a); free(a); } }
+	if (debug_flags) lr_printf("note", "debug flags %d", debug_flags);
+	if (debug_flags & 1) lr_line("note", "debug: audio off");
+	else if (vn_audio_init() < 0) lr_printf("warn", "audio: %s", vn_audio_status());
+	prefs_load();
+	apply_text_size();
+	if (autoplay_ms) prefs.cps = 0;
+	pspurp_remote_set_game("renpy", "renpy");
+	pspurp_remote_start(0);
+	lr_milestone("booted");
+	open_title();
+	unsigned last_stats = now_ms();
+	if (debug_flags & 1024) { SceUID w = sceKernelCreateThread("vn watchdog", watchdog_main, 0x18, 0x2000, PSP_THREAD_ATTR_USER, NULL); if (w >= 0) sceKernelStartThread(w, 0, NULL); }
+	while (!exit_requested) {
+		wd_where = 0; update();
+		wd_where = 1; loader_collect();
+		wd_where = 2; preload_tick();
+		wd_where = 3;
+		wd_where = 4; render(); wd_where = 5;
+		if (debug_flags & 8) sceDisplayWaitVblankStart(); else pspurp_flip_pace(&flip);
+		if (now_ms() - last_stats > 30000) { last_stats = now_ms(); log_stats("periodic"); }
+	}
+	leave("quit");
+	return 0;
+}

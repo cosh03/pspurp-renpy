@@ -1,0 +1,413 @@
+/* VN audio for the PSPURP Ren'Py player. MIT.
+ * Two sceMp3 streams (0 = music 44.1 kHz stereo, 1 = voice 22.05 kHz mono), each with its own decoder thread,
+ * playlist (play/queue lists, loop over the list), fade ramps and sleep/resume recovery (reopen the file at the
+ * byte position of the last decoded frame, like bitsy-psp psp/audio.c). Sound effects: whole s16 mono 22.05 kHz
+ * clips in RAM. One output thread mixes everything into a 44.1 kHz stereo sceAudioSRC channel. */
+#include <pspkernel.h>
+#include <pspsdk.h>
+#include <pspaudio.h>
+#include <pspmp3.h>
+#include <psputility.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "vn_audio.h"
+
+#define BLOCK 1024
+#define RATE 44100
+#define MAXLIST 16
+#define PATHLEN 200
+
+VnAudioStats vn_audio_stats;
+/* debug: raw PCM dumps (decoded per stream as sceMp3 returns it, and the final mix) */
+static SceUID dump_fd[3] = { -1, -1, -1 }; static volatile unsigned dump_blocks;
+void vn_audio_dump(const char *dir, unsigned seconds) {
+	static const char *nm[3] = { "dump_music.raw", "dump_voice.raw", "dump_mix.raw" };
+	char p[300];
+	for (int i = 0; i < 3; i++) { snprintf(p, sizeof p, "%s/%s", dir, nm[i]); dump_fd[i] = sceIoOpen(p, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777); }
+	dump_blocks = seconds * RATE / BLOCK;
+}
+volatile int vn_suspending;
+volatile unsigned vn_resume_gen;
+static volatile int term, ready;
+static SceUID out_th = -1;
+static char status[160] = "audio off";
+const char *vn_audio_status(void) { return status; }
+const char *vn_audio_debug(int k);
+
+typedef struct {
+	const char *name;
+	/* request mailbox (main thread -> decoder), guarded by req_sema */
+	SceUID req_sema, wake;
+	volatile unsigned req_gen, req_done;        /* requests queued / taken: processed in order (play then queue) */
+	struct { int kind, fadein, fadeout, loop, n; char list[MAXLIST][PATHLEN]; } req[4];
+	/* decoder-owned */
+	char list[MAXLIST][PATHLEN]; int n, idx, loop;
+	SceUID fd; int h, ch, rate, kbps;
+	int start, end;                 /* stream bytes (after ID3) */
+	int handle_start; unsigned handle_frames;
+	unsigned char *mp3buf; int mp3size; short *pcmbuf; int pcmsize;
+	/* ring (stereo frames at the stream rate) */
+	short *ring; int ring_frames; volatile int w, r, flush;
+	volatile int playing, primed, ended, at_end;   /* at_end: every byte handed to sceMp3 (the ring only drains now) */
+	volatile int gain, target, step;   /* 0..65536, ramped by the output thread */
+	volatile int vol;                  /* 0..100 */
+	volatile unsigned rate_live;       /* rate of the data in the ring */
+	unsigned pos_frac;                 /* output resampler position (16.16) */
+	SceUID th;
+	int logged; char dbg[96]; volatile const char *dstep; volatile unsigned nreq, nopen, ndec; char hist[64];
+} Stream;
+
+static unsigned char __attribute__((aligned(64))) mbuf0[64 * 1024], mbuf1[32 * 1024];
+static short __attribute__((aligned(64))) pbuf0[1152 * 2 * 2], pbuf1[1152 * 2 * 2];
+static short ring0[RATE * 2 * 2], ring1[22050 * 2 * 2];
+static Stream S[2];
+
+typedef struct { volatile const short *pcm; volatile int frames, pos, shift, loop; } Clip;
+static Clip clips[VN_CLIPS];
+static volatile int clip_vol = 100;
+static short __attribute__((aligned(64))) out_buf[2][BLOCK * 2];
+
+static int used(Stream *s) { return (s->w - s->r + s->ring_frames) % s->ring_frames; }
+
+static int mp3_frame_len(const unsigned char *h, int *kbps, int *sr_out) {
+	static const short br1[16] = { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0 };
+	static const short br2[16] = { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0 };
+	static const int sr1[3] = { 44100, 48000, 32000 };
+	if (h[0] != 0xFF || (h[1] & 0xE0) != 0xE0) return 0;
+	int ver = (h[1] >> 3) & 3, layer = (h[1] >> 1) & 3, bi = h[2] >> 4, si = (h[2] >> 2) & 3, pad = (h[2] >> 1) & 1;
+	if (ver == 1 || layer != 1 || bi == 0 || bi == 15 || si == 3) return 0;
+	int sr = sr1[si] >> (ver == 3 ? 0 : ver == 2 ? 1 : 2), br = (ver == 3 ? br1 : br2)[bi];
+	if (kbps) *kbps = br;
+	if (sr_out) *sr_out = sr;
+	return (ver == 3 ? 144000 : 72000) * br / sr + pad;
+}
+/* first position >= at where two consecutive frame headers agree */
+static int find_frame(Stream *s, int at) {
+	static unsigned char b[2][4096];
+	unsigned char *bb = b[s == &S[1]];
+	for (int chunk = 0; chunk < 8 && at < s->end; chunk++, at += 2048) {
+		if (sceIoLseek32(s->fd, at, PSP_SEEK_SET) < 0) return -1;
+		int n = sceIoRead(s->fd, bb, 4096);
+		if (n < 8) return -1;
+		for (int i = 0; i < 2048 && i + 4 <= n; i++) {
+			int len = mp3_frame_len(bb + i, NULL, NULL);
+			if (len < 24 || i + len + 4 > n) continue;
+			const unsigned char *nx = bb + i + len;
+			if (mp3_frame_len(nx, NULL, NULL) && nx[1] == bb[i + 1] && (nx[2] & 0x0C) == (bb[i + 2] & 0x0C)) return at + i;
+		}
+	}
+	return -1;
+}
+
+static int fill(Stream *s) {
+	SceUChar8 *dst; SceInt32 towrite, pos;
+	if (sceMp3GetInfoToAddStreamData(s->h, &dst, &towrite, &pos) < 0) return -1;
+	if (towrite <= 0) return 0;
+	/* never hand sceMp3 an empty block at the end of the stream (NotifyAddStreamData(0) aborted PPSSPP) */
+	if (pos >= s->end) { s->at_end = 1; return 0; }
+	if (pos + towrite > s->end) towrite = s->end - pos;
+	SceUInt32 t0 = sceKernelGetSystemTimeLow();
+	if (sceIoLseek32(s->fd, pos, PSP_SEEK_SET) < 0) return -1;
+	int r = sceIoRead(s->fd, dst, towrite);
+	if (r >= 0 && pos + r >= s->end) s->at_end = 1;
+	SceUInt32 dt = sceKernelGetSystemTimeLow() - t0;
+	if (dt > vn_audio_stats.max_read_us) vn_audio_stats.max_read_us = dt;
+	if (r <= 0) { if (r == 0) s->at_end = 1; return r < 0 ? -1 : 0; }
+	return sceMp3NotifyAddStreamData(s->h, r);
+}
+
+static void s_close(Stream *s) {
+	if (s->h >= 0) { sceMp3ReleaseMp3Handle(s->h); s->h = -1; }
+	if (s->fd >= 0) { sceIoClose(s->fd); s->fd = -1; }
+}
+
+/* opens list[idx] at byte position at (0 = start) */
+static int s_open(Stream *s, int at) {
+	const char *path = s->list[s->idx];
+	unsigned base = 0, size = 0; char real[PATHLEN];          /* "@<offset> <size> <file>": a member of data.pak */
+	if (path[0] == '@' && sscanf(path + 1, "%u %u %199[^\n]", &base, &size, real) == 3) path = real;
+	s->fd = sceIoOpen(path, PSP_O_RDONLY, 0777);
+	if (s->fd < 0) { snprintf(status, sizeof status, "%s: open %s failed", s->name, path); snprintf(s->dbg, sizeof s->dbg, "%s", status); s->fd = -1; return -1; }
+	unsigned char hd[10];
+	s->start = base;
+	sceIoLseek32(s->fd, base, PSP_SEEK_SET);
+	if (sceIoRead(s->fd, hd, 10) == 10 && !memcmp(hd, "ID3", 3))
+		s->start = base + 10 + ((hd[6] & 0x7f) << 21 | (hd[7] & 0x7f) << 14 | (hd[8] & 0x7f) << 7 | (hd[9] & 0x7f)) + ((hd[5] & 0x10) ? 10 : 0);
+	s->end = size ? (int)(base + size) : sceIoLseek32(s->fd, 0, PSP_SEEK_END);
+	int f0 = find_frame(s, s->start);
+	s->kbps = 0;
+	if (f0 >= 0) {
+		unsigned char fh[4];
+		sceIoLseek32(s->fd, f0, PSP_SEEK_SET);
+		if (sceIoRead(s->fd, fh, 4) == 4) mp3_frame_len(fh, &s->kbps, NULL);
+	}
+	if (at > s->start) { int f = find_frame(s, at); at = f > s->start ? f : s->start; }
+	else at = s->start;
+	SceMp3InitArg a;
+	memset(&a, 0, sizeof a);
+	a.mp3StreamStart = at; a.mp3StreamEnd = s->end;
+	a.mp3Buf = s->mp3buf; a.mp3BufSize = s->mp3size;
+	a.pcmBuf = (SceUChar8 *)s->pcmbuf; a.pcmBufSize = s->pcmsize;
+	s->h = sceMp3ReserveMp3Handle(&a);
+	if (s->h < 0) { snprintf(status, sizeof status, "%s: reserve %08x", s->name, s->h); snprintf(s->dbg, sizeof s->dbg, "%s", status); s->h = -1; s_close(s); return -1; }
+	fill(s);
+	int r = sceMp3Init(s->h);
+	if (r < 0) { snprintf(status, sizeof status, "%s: sceMp3Init %08x", s->name, r); snprintf(s->dbg, sizeof s->dbg, "%s", status); s_close(s); return -1; }
+	sceMp3SetLoopNum(s->h, 0);         /* the playlist loops, not the handle */
+	s->ch = sceMp3GetMp3ChannelNum(s->h); if (s->ch < 1) s->ch = 2;
+	s->rate = sceMp3GetSamplingRate(s->h); if (s->rate <= 0) s->rate = RATE;
+	s->handle_start = at; s->handle_frames = 0; s->at_end = 0;
+	snprintf(status, sizeof status, "%s %d Hz %d ch %d kbps", s->name, s->rate, s->ch, s->kbps);
+	return 0;
+}
+
+static int s_position(Stream *s) {     /* byte offset of the next undecoded frame (CBR estimate) */
+	if (s->kbps <= 0 || s->rate <= 0) return s->start;
+	return s->handle_start + (int)((long long)s->handle_frames * s->kbps * 125 / s->rate);
+}
+
+static void ramp(Stream *s, int target, int ms) {
+	int blocks = ms * (RATE / BLOCK) / 1000;
+	s->step = blocks > 0 ? 65536 / blocks + 1 : 65536;
+	s->target = target;
+}
+
+static void wait_gain_zero(Stream *s, unsigned gen, int ms) {
+	for (int t = 0; t < ms / 10 + 50 && s->gain > 0 && s->req_gen == gen && !term; t++) sceKernelDelayThread(10000);
+}
+
+static void flush_ring(Stream *s) {
+	s->flush = 1;
+	for (int t = 0; t < 100 && s->flush && !term; t++) sceKernelDelayThread(2000);
+	s->primed = 0;
+}
+
+static int decoder_main(SceSize args, void *argp) {
+	Stream *s = *(Stream **)argp;
+	pspSdkDisableFPUExceptions();
+	unsigned gen = 0, rgen = vn_resume_gen;
+	int resume_at = -1;
+	while (!term) {
+		if (vn_suspending) {                     /* going to sleep: no I/O; the handles die with the sleep */
+			if (s->h >= 0) { resume_at = s_position(s); s_close(s); }
+			sceKernelDelayThread(20000); continue;
+		}
+		if (rgen != vn_resume_gen) {
+			rgen = vn_resume_gen;
+			if (resume_at >= 0 && s->playing) {
+				vn_audio_stats.reopens++;
+				if (s_open(s, resume_at) < 0) { s->idx = 0; if (s_open(s, 0) < 0) s->playing = 0; }
+			}
+			resume_at = -1;
+			continue;
+		}
+		if (s->req_done != s->req_gen) {
+			static char tmps[2][MAXLIST][PATHLEN];
+			char (*tmp)[PATHLEN] = tmps[s == &S[1]];
+			s->dstep = "req"; s->nreq++;
+			sceKernelWaitSema(s->req_sema, 1, NULL);
+			if (s->req_gen - s->req_done > 4) s->req_done = s->req_gen - 4;   /* overflow: oldest dropped */
+			int slot = s->req_done % 4;
+			int kind = s->req[slot].kind, fi = s->req[slot].fadein, fo = s->req[slot].fadeout, loop = s->req[slot].loop, n = s->req[slot].n;
+			memcpy(tmp, s->req[slot].list, sizeof s->req[slot].list);
+			s->req_done++;
+			gen = s->req_gen;
+			{ int l = strlen(s->hist); if (l > 56) { memmove(s->hist, s->hist + 8, l - 7); l -= 8; } snprintf(s->hist + l, sizeof s->hist - l, "%c%d,", "PQS"[kind % 3], n); }
+			sceKernelSignalSema(s->req_sema, 1);
+			if (kind == VN_QUEUE && s->playing && s->h >= 0) {   /* keep the current track, replace what follows it */
+				memcpy(s->list[0], s->list[s->idx], PATHLEN);
+				for (int i = 0; i < n && i + 1 < MAXLIST; i++) memcpy(s->list[i + 1], tmp[i], PATHLEN);
+				s->n = n + 1 < MAXLIST ? n + 1 : MAXLIST; s->idx = 0; s->loop = loop;
+				continue;
+			}
+			if (s->h >= 0 && fo > 0) { ramp(s, 0, fo); wait_gain_zero(s, gen, fo); }
+			s->dstep = "flush";
+			s_close(s); flush_ring(s);
+			s->playing = 0; s->ended = 0;
+			s->dstep = "open"; s->nopen++;
+			if (kind == VN_STOP || n == 0) { s->gain = s->target = 65536; continue; }
+			memcpy(s->list, tmp, sizeof s->list); s->n = n; s->idx = 0; s->loop = loop;
+			if (s_open(s, 0) == 0) {
+				s->dstep = "playing";
+				s->playing = 1;
+				if (fi > 0) { s->gain = 0; ramp(s, 65536, fi); } else s->gain = s->target = 65536;
+			}
+			continue;
+		}
+		if (s->h < 0) { sceKernelWaitSema(s->wake, 1, NULL); continue; }
+		if (s->ring_frames - 1 - used(s) < 1152) { sceKernelDelayThread(8000); continue; }
+		if (sceMp3CheckStreamDataNeeded(s->h) > 0 && fill(s) < 0) {
+			snprintf(status, sizeof status, "%s read error", s->name); s_close(s); s->playing = 0; continue;
+		}
+		short *pcm;
+		SceUInt32 t0 = sceKernelGetSystemTimeLow();
+		int bytes = sceMp3Decode(s->h, &pcm);
+		s->ndec++;
+		SceUInt32 dt = sceKernelGetSystemTimeLow() - t0;
+		if (dt > vn_audio_stats.max_decode_us) vn_audio_stats.max_decode_us = dt;
+		if (bytes <= 0) {                        /* end of this track: next one in the list */
+			s_close(s);
+			if (s->idx + 1 < s->n) s->idx++;
+			else if (s->loop) { s->idx = 0; vn_audio_stats.loops++; }
+			else { s->playing = 0; s->ended = 1; continue; }
+			if (s_open(s, 0) < 0) s->playing = 0;
+			continue;
+		}
+		if (dump_blocks && dump_fd[s == &S[1]] >= 0) sceIoWrite(dump_fd[s == &S[1]], pcm, bytes);
+		if (vn_audio_stats.decoded == 0 || (s == &S[1] && !s->logged)) { s->logged = 1; snprintf(s->dbg, sizeof s->dbg, "%s: %d Hz ch=%d bytes=%d first decode", s->name, s->rate, s->ch, bytes); }
+		/* sceMp3Decode always returns interleaved 16-bit STEREO, also for mono files (mono read as mono played
+		 * every voice line at half speed with L/R samples interleaved: the "scrambled" voice) */
+		int frames = bytes / 4, w = s->w;
+		s->rate_live = s->rate;
+		for (int i = 0; i < frames; i++) {
+			short l = pcm[i * 2], r = pcm[i * 2 + 1];
+			s->ring[w * 2] = l; s->ring[w * 2 + 1] = r;
+			w = (w + 1) % s->ring_frames;
+		}
+		s->w = w;
+		s->handle_frames += frames;
+		vn_audio_stats.decoded += frames;
+	}
+	s_close(s);
+	return 0;
+}
+
+static inline short sat(int v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : v; }
+
+static int output_main(SceSize args, void *argp) {
+	if (sceAudioSRCChReserve(BLOCK, RATE, 2) < 0) { snprintf(status, sizeof status, "sceAudioSRCChReserve failed"); return 0; }
+	static int mix[BLOCK * 2];
+	int cur = 0;
+	while (!term) {
+		if (vn_suspending) { sceKernelDelayThread(10000); continue; }
+		memset(mix, 0, sizeof mix);
+		for (int k = 0; k < 2; k++) {
+			Stream *s = &S[k];
+			int g = s->gain;
+			if (g < s->target) { g += s->step; if (g > s->target) g = s->target; }
+			else if (g > s->target) { g -= s->step; if (g < s->target) g = s->target; }
+			s->gain = g;
+			if (s->flush) { s->r = s->w; s->flush = 0; s->pos_frac = 0; }
+			int avail = used(s);
+			unsigned rate = s->rate_live ? s->rate_live : RATE;
+			unsigned step = (unsigned)((rate << 16) / RATE);          /* source frames per output frame, 16.16 */
+			int need = (int)(((unsigned long long)BLOCK * step + s->pos_frac) >> 16) + 1;
+			if (!s->playing) s->primed = 0;           /* stopped / ended: play out what is left, no underrun logic */
+			else if (!s->primed) {                   /* prebuffer 0.25 s after a start / resume, then play */
+				if (avail >= (int)rate / 4) s->primed = 1;
+				else continue;
+			}
+			if (avail < need && s->playing) {
+				if (s->playing && s->primed && !(s->at_end && (k == 1 || s->idx + 1 >= s->n))) { vn_audio_stats.underruns++; if (k) vn_audio_stats.voice_underruns++; }
+				if (s->playing) { s->primed = 0; continue; }
+			}
+			long long gv = (long long)g * s->vol / 100;
+			int r = s->r; unsigned frac = s->pos_frac; int consumed = 0;
+			for (int i = 0; i < BLOCK; i++) {
+				if (consumed >= avail) break;
+				mix[i * 2] += (int)((s->ring[r * 2] * gv) >> 16);
+				mix[i * 2 + 1] += (int)((s->ring[r * 2 + 1] * gv) >> 16);
+				frac += step;
+				int adv = frac >> 16; frac &= 0xFFFF;
+				r = (r + adv) % s->ring_frames; consumed += adv;
+			}
+			s->r = r; s->pos_frac = frac;
+		}
+		int cv = clip_vol;
+		for (int c = 0; c < VN_CLIPS; c++) {
+			Clip *k = &clips[c];
+			const short *p = (const short *)k->pcm;
+			if (!p) continue;
+			int pos = k->pos, fr = k->frames, sh = k->shift;
+			for (int i = 0; i < BLOCK; i++, pos++) {
+				if ((pos >> sh) >= fr) { if (k->loop) pos = 0; else break; }
+				int v = p[pos >> sh] * cv / 100;          /* 22.05 / 11.025 kHz -> 44.1 kHz */
+				mix[i * 2] += v; mix[i * 2 + 1] += v;
+			}
+			k->pos = pos;
+			if ((pos >> sh) >= fr && !k->loop) k->pcm = NULL;
+		}
+		short *o = out_buf[cur];
+		for (int i = 0; i < BLOCK * 2; i++) o[i] = sat(mix[i]);
+		vn_audio_stats.blocks++;
+		if (dump_blocks) {
+			if (dump_fd[2] >= 0) sceIoWrite(dump_fd[2], o, BLOCK * 4);
+			if (--dump_blocks == 0) for (int i = 0; i < 3; i++) if (dump_fd[i] >= 0) { sceIoClose(dump_fd[i]); dump_fd[i] = -1; }
+		}
+		sceAudioSRCOutputBlocking(PSP_AUDIO_VOLUME_MAX, o);
+		cur ^= 1;
+	}
+	sceAudioSRCChRelease();
+	return 0;
+}
+
+static void s_init(Stream *s, const char *name, unsigned char *mb, int ms, short *pb, int ps, short *ring, int rf, int prio) {
+	memset(s, 0, sizeof *s);
+	s->name = name; s->h = -1; s->fd = -1; s->mp3buf = mb; s->mp3size = ms; s->pcmbuf = pb; s->pcmsize = ps;
+	s->ring = ring; s->ring_frames = rf; s->gain = s->target = s->step = 65536; s->vol = 100;
+	s->req_sema = sceKernelCreateSema("vn req", 0, 1, 1, NULL);
+	s->wake = sceKernelCreateSema("vn wake", 0, 0, 1, NULL);
+	static Stream *argv[2]; argv[s == &S[1]] = s;
+	s->th = sceKernelCreateThread(name, decoder_main, prio, 0x8000, PSP_THREAD_ATTR_USER, NULL);
+	if (s->th >= 0) sceKernelStartThread(s->th, sizeof(Stream *), &argv[s == &S[1]]);
+}
+
+int vn_audio_init(void) {
+	int r = sceUtilityLoadModule(PSP_MODULE_AV_AVCODEC);
+	if (r < 0 && r != (int)0x80020139) { snprintf(status, sizeof status, "avcodec %08x", r); return -1; }
+	r = sceUtilityLoadModule(PSP_MODULE_AV_MP3);
+	if (r < 0 && r != (int)0x80020139) { snprintf(status, sizeof status, "mp3 module %08x", r); return -1; }
+	if ((r = sceMp3InitResource()) < 0) { snprintf(status, sizeof status, "sceMp3InitResource %08x", r); return -1; }
+	/* decoders above the main thread (0x20): file reads for audio win over image loading */
+	s_init(&S[0], "music", mbuf0, sizeof mbuf0, pbuf0, sizeof pbuf0, ring0, RATE * 2, 0x16);
+	s_init(&S[1], "voice", mbuf1, sizeof mbuf1, pbuf1, sizeof pbuf1, ring1, 22050 * 2, 0x17);
+	out_th = sceKernelCreateThread("vn audio out", output_main, 0x12, 0x4000, PSP_THREAD_ATTR_USER, NULL);
+	if (out_th >= 0) sceKernelStartThread(out_th, 0, NULL);
+	ready = 1;
+	snprintf(status, sizeof status, "audio ready");
+	return 0;
+}
+
+void vn_stream_request(int st, int kind, const char *const *paths, int n, int fadein_ms, int fadeout_ms, int loop) {
+	if (!ready || st < 0 || st > 1) return;
+	Stream *s = &S[st];
+	sceKernelWaitSema(s->req_sema, 1, NULL);
+	int slot = s->req_gen % 4;
+	s->req[slot].kind = kind; s->req[slot].fadein = fadein_ms; s->req[slot].fadeout = fadeout_ms; s->req[slot].loop = loop;
+	s->req[slot].n = n > MAXLIST ? MAXLIST : n;
+	for (int i = 0; i < s->req[slot].n; i++) snprintf(s->req[slot].list[i], PATHLEN, "%s", paths[i]);
+	s->req_gen++;
+	sceKernelSignalSema(s->req_sema, 1);
+	sceKernelSignalSema(s->wake, 1);
+}
+int vn_stream_playing(int st) { return ready && S[st].playing; }
+void vn_audio_volumes(int music, int sfx, int voice) { S[0].vol = music; S[1].vol = voice; clip_vol = sfx; }
+
+void vn_clip_play(int ch, const short *pcm, int frames, int div, int loop) {
+	if (ch < 0 || ch >= VN_CLIPS || frames <= 0) return;
+	clips[ch].pcm = NULL; clips[ch].frames = frames; clips[ch].pos = 0; clips[ch].shift = div == 2 ? 2 : 1; clips[ch].loop = loop; clips[ch].pcm = pcm;
+}
+int vn_clip_busy(int ch) { return ch >= 0 && ch < VN_CLIPS && clips[ch].pcm != NULL; }
+void vn_clip_stop(int ch) { if (ch >= 0 && ch < VN_CLIPS) clips[ch].pcm = NULL; }
+
+void vn_audio_shutdown(void) {
+	if (!ready) return;
+	term = 1;
+	for (int k = 0; k < 2; k++) sceKernelSignalSema(S[k].wake, 1);
+	SceUID th[3] = { S[0].th, S[1].th, out_th };        /* decoders release their sceMp3 handles on the way out */
+	for (int i = 0; i < 3; i++) {
+		if (th[i] < 0) continue;
+		SceUInt t = 600000;
+		if (sceKernelWaitThreadEnd(th[i], &t) < 0) sceKernelTerminateDeleteThread(th[i]); else sceKernelDeleteThread(th[i]);
+	}
+	/* no sceMp3TermResource here: we are about to exit / LoadExec (which frees it); on hardware it blocked once
+	 * on an event flag when the player chain-loaded the launcher */
+	ready = 0;
+}
+
+const char *vn_audio_debug(int k) {
+	static char b[2][200]; Stream *s = &S[k & 1];
+	snprintf(b[k & 1], sizeof b[0], "%s [step=%s req=%u open=%u dec=%u h=%d playing=%d reqs=%s]", s->dbg, s->dstep ? s->dstep : "-", s->nreq, s->nopen, s->ndec, s->h, s->playing, s->hist);
+	return b[k & 1];
+}

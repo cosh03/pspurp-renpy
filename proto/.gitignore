@@ -1,0 +1,7 @@
+*.o
+*.d
+*.elf
+EBOOT.PBP
+PARAM.SFO
+.chk/
+__pycache__/
