@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <malloc.h>
 #include <zlib.h>
 #include <math.h>
@@ -28,6 +29,9 @@
 PSP_MODULE_INFO("PSPURPRenPy", 0, 1, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(-1024);
+PSP_HEAP_THRESHOLD_SIZE_KB(3072);   /* this PSPSDK ignores a negative heap size: the heap is the largest free block minus
+                                     * this threshold (default ~1 MB). 3 MB stay outside it: thread stacks, audio / video
+                                     * and the PSPURP HOME menu's 272 KB overlay (STP: HOME went to the XMB dialog) */
 
 #ifndef VN_VERSION
 #define VN_VERSION "proto"
@@ -53,8 +57,13 @@ static void fatal(const char *msg) __attribute__((noreturn));
 
 /* ------------------------------------------------------------------------------------------------ script data */
 enum { OP_SAY = 1, OP_SHOW, OP_SCENE, OP_HIDE, OP_WITH, OP_PLAY, OP_STOP, OP_PAUSE, OP_MENU, OP_JUMP, OP_CALL, OP_RETURN,
-       OP_JMPF, OP_SET, OP_QUEUE, OP_NOP, OP_MOVIE, OP_NVLCLEAR, OP_CAMERA, OP_INPUT, OP_SCREEN = 64 /* screen.c */ };
-enum { E_END, E_INT, E_VAR, E_STR, E_BIN, E_NOT, E_NEG, E_RAND, E_CHOICE, E_LIST, E_DICT, E_IN, E_LEN, E_INDEX, E_APPEND, E_REMOVE, E_CLEAR, E_SETITEM, E_ADD, E_PLAYING };
+       OP_JMPF, OP_SET, OP_QUEUE, OP_NOP, OP_MOVIE, OP_NVLCLEAR, OP_CAMERA, OP_INPUT,
+       OP_JUMPV, OP_LEAVE, OP_ARET, OP_AUTOSAVE,         /* python blocks (pycompile.py): jump/call by name, leave / end a screen action subroutine */
+       OP_EVAL, OP_SETL, OP_PRET, OP_LOG,                /* classes and objects (pyobj.c): call statement, set local, function return, print() */
+       OP_SCALL, OP_FRCLR,                               /* a call that may interact (VM frame, pyobj.c vm_enter), leave every frame (renpy.jump) */
+       OP_SCREEN = 64 /* screen.c */ };
+enum { E_END, E_INT, E_VAR, E_STR, E_BIN, E_NOT, E_NEG, E_RAND, E_CHOICE, E_LIST, E_DICT, E_IN, E_LEN, E_INDEX, E_APPEND, E_REMOVE, E_CLEAR, E_SETITEM, E_ADD, E_PLAYING,
+       E_TIME, E_SHUFFLE, E_PICK, E_FLT };       /* value types: 0 int, 1 string id, 2 list, 3 dict, 4 float (bits) */
 typedef struct { int path; short ox, oy, w, h; unsigned short ow, oh; unsigned char kind, fmt; unsigned color; } FileRec;
 typedef struct { int attr, group, file; unsigned char dflt; } Ent;
 typedef struct { int name, layered, n; Ent *e; } Tag;
@@ -62,6 +71,10 @@ typedef struct { short x, xa, y, ya, zoom, alpha; } Place;
 typedef struct { int name; unsigned color; int image; unsigned char nvl, centered; } Char;
 
 static int scr_w, scr_h, mm_bg, mm_music, start_pc, game_name;
+#define SCRIPT_FORMAT 5        /* script.bin version this player reads (convert.py SCRIPT_VERSION) */
+#define SCRIPT_FORMAT_MIN 3    /* 3: no classes / objects; lists are copied on assignment */
+static int script_fmt = SCRIPT_FORMAT;
+static int pyc_load(const int *w, int nw);
 static int nstr; static char **str;
 #define NDYN 32
 static int ndyn, dyn_sid[NDYN];          /* string ids that hold typed text (renpy.input) */
@@ -70,7 +83,7 @@ static int ntag; static Tag *tags;
 static int nplace; static Place *places;
 static int nchar; static Char *chars;
 static int nvar; static int *var_name, *var_init, *vars; static unsigned char *var_str, *var_str_init;
-static int nlabel; static int *label_name, *label_pc;
+static int nlabel; static int *label_name, *label_pc; static unsigned *label_fp;    /* LFP1: per-label fingerprints (saves) */
 static int nexpr; static int *exprs;
 static int ncode; static int *code;
 static unsigned script_bytes;
@@ -87,7 +100,7 @@ typedef struct { int font; unsigned color; int align, x, y, w, who_font; } SayRo
 static int nside; static int (*side)[2]; static char (*side_attr)[64];
 static int nsayl; static SayRow *sayl;
 static int nfvar; static int (*fvar)[3];          /* FVAR: font -> its Small / Large variant */
-static int *var_list;                    /* variable -> its list pool entry (-1 none) */
+static int nsfmap, *sfmap;                        /* FMAP: screen text fonts -> atlas entry */
 static int nlinit; static unsigned char *linit_kind; static int *linit_n; static int **linit_v; static unsigned char **linit_f;
 void var_list_reset(int var);
 typedef struct { int font, w, align; float x, y; unsigned color; } SayCol;
@@ -109,6 +122,7 @@ static int ent_file(int f) {
 }
 static int movie_idx(int f) { return f >= 0 && f < nfile && movie_of_file && movie_of_file[f] >= 0 ? movie_of_file[f] : -1; }
 static int gx = 0, gy = 1, gw = SCR_W, gh = SCR_H - 2;    /* game area on screen: scaled to fit, centred (pillar/letterbox) */
+static float atl_sc = 1;      /* game pixels -> PSP pixels (ATL values from expressions) */
 
 /* data.pak (RPK1): all game data in one file; a path "@<offset> <size> <pak path>" names a member */
 static char pak_file[300]; static int npak; static char **pak_name; static unsigned *pak_off, *pak_size;
@@ -212,7 +226,15 @@ static void load_script(void) {
 	if (!b) fatal("script.bin not found in the game folder (run proto/convert.py)");
 	script_bytes = len;
 	if (memcmp(p, "RVN1", 4)) fatal("script.bin: bad magic");
-	p += 4; RD(unsigned); scr_w = RD(unsigned short); scr_h = RD(unsigned short); mm_bg = RD(int); mm_music = RD(int);
+	p += 4;
+	{   /* format version: games converted for another player version are refused with a plain message */
+		unsigned ver = RD(unsigned);
+		lr_printf("script", "format=%u player_format=%u", ver, SCRIPT_FORMAT);
+		script_fmt = (int)ver;
+		if (ver < SCRIPT_FORMAT_MIN) fatal("This game needs re-converting: it was converted for an older PSPURP Ren'Py player. Add it to PSPURP again (Rebuild for the PSP).");
+		if (ver > SCRIPT_FORMAT) fatal("This game was converted for a newer PSPURP Ren'Py player. Update PSPURP and sync the PSP again.");
+	}
+	scr_w = RD(unsigned short); scr_h = RD(unsigned short); mm_bg = RD(int); mm_music = RD(int);
 	start_pc = RD(int); game_name = RD(int);
 	nstr = RD(unsigned); unsigned sbl = RD(unsigned);
 	str = malloc((nstr + 1) * sizeof(char *)); char *sb = malloc(sbl + nstr + 1);
@@ -276,9 +298,17 @@ static void load_script(void) {
 		} else if (!memcmp(tag, "TXST", 4) && p + cnt * 10 <= b + len) {
 			txst = malloc(cnt * sizeof(TxOutline) + 1); ntxst = cnt;
 			for (unsigned i = 0; i < cnt; i++) { txst[i].what = RD(unsigned char); txst[i].what_col = RD(unsigned); txst[i].who = RD(unsigned char); txst[i].who_col = RD(unsigned); }
+		} else if (!memcmp(tag, "FMAP", 4) && p + cnt * 4 <= b + len) {
+			nsfmap = cnt; sfmap = malloc(cnt * 4 + 4); memcpy(sfmap, p, cnt * 4); p += cnt * 4;
+		} else if (!memcmp(tag, "PYC1", 4) && p + cnt * 4 <= b + len) {      /* subroutines + classes (pyobj.c) */
+			int *w = malloc(cnt * 4 + 4); memcpy(w, p, cnt * 4); p += cnt * 4;
+			if (pyc_load(w, cnt) < 0) lr_printf("warn", "script.bin: bad PYC1 section");
+			free(w);
+		} else if (!memcmp(tag, "LFP1", 4) && p + cnt * 4 <= b + len) {
+			if ((int)cnt == nlabel) { label_fp = malloc(cnt * 4 + 4); memcpy(label_fp, p, cnt * 4); }
+			p += cnt * 4;
 		} else break;                        /* unknown section: stop (newer converter) */
 	}
-	var_list = malloc(nvar * 4 + 4); for (int i = 0; i < nvar; i++) var_list[i] = -1;
 	for (int i = 0; i < nvar; i++) if (var_str_init[i] >= 2) var_list_reset(i);
 	movie_of_file = malloc((nfile + 1) * sizeof(short)); for (int i = 0; i <= nfile; i++) movie_of_file[i] = -1;
 	for (int i = 0; i < nmovie && i < 32767; i++)
@@ -296,7 +326,7 @@ static void load_script(void) {
 	if (bad) lr_printf("warn", "script.bin: %u out-of-range string ids (old converter?)", bad);
 	{	/* same fit as convert.py geom(): min(480/w, 272/h), centred */
 		float sc = (float)SCR_W / scr_w < (float)SCR_H / scr_h ? (float)SCR_W / scr_w : (float)SCR_H / scr_h;
-		gw = (int)(scr_w * sc + 0.5f); gh = (int)(scr_h * sc + 0.5f); gx = (SCR_W - gw) / 2; gy = (SCR_H - gh) / 2;
+		gw = (int)(scr_w * sc + 0.5f); gh = (int)(scr_h * sc + 0.5f); gx = (SCR_W - gw) / 2; gy = (SCR_H - gh) / 2; atl_sc = sc;
 	}
 }
 
@@ -623,6 +653,10 @@ static void text_begin(void) {
 	sceGuTexFilter(GU_NEAREST, GU_NEAREST);
 	sceGuTexFlush();
 }
+/* text drawn this frame that a choice panel must not cover (say / caption text = 2, free screen text = 1) */
+#define TXR_MAX 64
+typedef struct { short x0, y0, x1, y1; char p; } TxRect;
+static TxRect txr[TXR_MAX]; static int ntxr, txr_prio;
 static unsigned col_alpha(unsigned c, int pct) { return pct >= 100 ? c : (c & 0xFFFFFF) | ((((c >> 24) * (unsigned)pct) / 100) << 24); }
 /* draws [s, end) of a string whose markup starts at origin (style carried across wrapped lines) */
 static void draw_line(int fi, float x, float y, const char *origin, const char *s, const char *end, unsigned color, int shadow) {
@@ -638,7 +672,7 @@ static void draw_line(int fi, float x, float y, const char *origin, const char *
 	static const signed char off8[8][2] = { {-1,-1},{0,-1},{1,-1},{-1,0},{1,0},{-1,1},{0,1},{1,1} };
 	static const signed char off4[4][2] = { {-1,0},{1,0},{0,-1},{0,1} };
 	int npass = outline == 1 ? 5 : outline ? 9 : shadow ? 2 : 1;
-	float rx[64], rw[64], ry[64]; unsigned rc[64]; int nr = 0;
+	float rx[64], rw[64], ry[64]; unsigned rc[64]; int nr = 0; float endx = x;
 	for (int pass = 0; pass < npass; pass++) {
 		int main_pass = pass == npass - 1;
 		float ox = 0, oy = 0;
@@ -681,8 +715,10 @@ static void draw_line(int fi, float x, float y, const char *origin, const char *
 		}
 		if (k) sceGuDrawArray(GU_SPRITES, TVT, k, 0, v);
 		if (kt) { sceGuTexFilter(GU_LINEAR, GU_LINEAR); sceGuDrawArray(GU_TRIANGLES, TVT, kt, 0, tv); sceGuTexFilter(GU_NEAREST, GU_NEAREST); }
+		endx = cx;
 	}
 	for (int i = 0; i < nr; i++) fill_rect(rx[i], ry[i], rw[i], 1, rc[i]);
+	if (txr_prio && ntxr < TXR_MAX && endx > x + 1) { TxRect *r = &txr[ntxr++]; r->x0 = x; r->x1 = endx + 1; r->y0 = y; r->y1 = y + f->lineh; r->p = txr_prio; }
 }
 static void draw_text(int fi, float x, float y, const char *s, const char *end, unsigned color, int shadow) {
 	draw_line(fi, x, y, s, s, end, color, shadow);
@@ -834,6 +870,18 @@ typedef struct { float v[AP_N]; unsigned char rel[AP_N]; float dim[AP_N]; } AtlS
 static float atl_f(int w) { union { int i; float f; } u; u.i = w; return u.f; }
 static float atl_px(const AtlState *a, int k) { return a->rel[k] ? a->v[k] * a->dim[k] : a->v[k]; }
 static void atl_put(AtlState *a, int pw, float v) { int k = pw & 255; if (k > 0 && k < AP_N) { a->v[k] = v; a->rel[k] = (pw & 256) ? 1 : 0; } }
+/* a property value word: float bits, or (flag 512) an expression evaluated now: a float is a fraction for
+ * positions / anchors, an int is game pixels (scaled to the PSP like the converter does for constants) */
+
+static int eval(int e); static int expr_str; static float vf(int v, int f);
+static float atl_val(int *pw, int word) {
+	if (!(*pw & 512)) return atl_f(word);
+	int r = eval(word), id = *pw & 255, pos = id == AP_XPOS || id == AP_YPOS || id == AP_XANCHOR || id == AP_YANCHOR;
+	*pw &= 255;
+	if (expr_str == 4) { float f = vf(r, 4); if (pos) *pw |= 256; return f; }
+	return pos || id == AP_XOFF || id == AP_YOFF ? r * atl_sc : (float)r;
+}
+static int atl_ms(int d) { if (d >= 0) return d; int r = eval(-1 - d); return expr_str == 4 ? (int)(vf(r, 4) * 1000) : r * 1000; }
 static float warp(int w, float t) {
 	switch (w) { case 1: return .5f - cosf(3.14159265f * t) / 2; case 2: return cosf((1 - t) * 1.5707963f); case 3: return 1 - cosf(t * 1.5707963f); }
 	return t;
@@ -845,20 +893,20 @@ static float atl_block(const int *w, int len, float e, AtlState *a, int depth) {
 	while (i < len) {
 		int op = w[i];
 		if (op == 0) break;
-		if (op == 1) { int n = w[i + 1]; for (int k = 0; k < n; k++) atl_put(a, w[i + 2 + 2 * k], atl_f(w[i + 3 + 2 * k])); i += 2 + 2 * n; }
+		if (op == 1) { int n = w[i + 1]; for (int k = 0; k < n; k++) { int pw = w[i + 2 + 2 * k]; float v = atl_val(&pw, w[i + 3 + 2 * k]); atl_put(a, pw, v); } i += 2 + 2 * n; }
 		else if (op == 2) {
-			int wp = w[i + 1], d = w[i + 2], n = w[i + 3]; const int *pv = &w[i + 4]; i += 4 + 2 * n;
+			int wp = w[i + 1], d = atl_ms(w[i + 2]), n = w[i + 3]; const int *pv = &w[i + 4]; i += 4 + 2 * n;
 			if (e < d) {
 				float t = warp(wp, d > 0 ? e / d : 1);
 				for (int k = 0; k < n; k++) {
-					int pw = pv[2 * k], id = pw & 255; float to = atl_f(pv[2 * k + 1]);
+					int pw = pv[2 * k]; float to = atl_val(&pw, pv[2 * k + 1]); int id = pw & 255;
 					if (id <= 0 || id >= AP_N) continue;
 					if (((pw & 256) ? 1 : 0) == a->rel[id]) a->v[id] += (to - a->v[id]) * t;
 					else { float from = atl_px(a, id), tpx = (pw & 256) ? to * a->dim[id] : to; a->v[id] = from + (tpx - from) * t; a->rel[id] = 0; }
 				}
 				return -1;
 			}
-			for (int k = 0; k < n; k++) atl_put(a, pv[2 * k], atl_f(pv[2 * k + 1]));
+			for (int k = 0; k < n; k++) { int pw = pv[2 * k]; float v = atl_val(&pw, pv[2 * k + 1]); atl_put(a, pw, v); }
 			e -= d; used += d;
 		}
 		else if (op == 3) { int d = w[i + 1]; i += 2; if (e < d) return -1; e -= d; used += d; }
@@ -884,11 +932,18 @@ static float atl_block(const int *w, int len, float e, AtlState *a, int depth) {
 	}
 	return used;
 }
+/* `show tag:` with a new ATL block on an image already showing: Ren'Py's new transform starts from the old one's
+ * properties (position, zoom, alpha ...). Kept per (tag, layer) apart from Shown (whose layout is in the saves). */
+typedef struct { int tag, layer, valid; float v[AP_N]; unsigned char rel[AP_N]; } AtlBase;
+static AtlBase atl_base[MAXSHOW];
+static const AtlBase *atl_base_cur;          /* the base the next atl_eval starts from */
+static AtlBase *atl_base_of(int tag, int layer) { for (int i = 0; i < MAXSHOW; i++) if (atl_base[i].valid && atl_base[i].tag == tag && atl_base[i].layer == layer) return &atl_base[i]; return NULL; }
 static void atl_eval(int prog, unsigned t0, float img_w, float img_h, AtlState *a) {
 	memset(a, 0, sizeof *a);
 	a->v[AP_XPOS] = .5f; a->rel[AP_XPOS] = 1; a->v[AP_XANCHOR] = .5f; a->rel[AP_XANCHOR] = 1;
 	a->v[AP_YPOS] = 1.f; a->rel[AP_YPOS] = 1; a->v[AP_YANCHOR] = 1.f; a->rel[AP_YANCHOR] = 1;
 	a->v[AP_ZOOM] = a->v[AP_XZOOM] = a->v[AP_YZOOM] = a->v[AP_ALPHA] = 1.f;
+	if (atl_base_cur) { memcpy(a->v, atl_base_cur->v, sizeof a->v); memcpy(a->rel, atl_base_cur->rel, sizeof a->rel); atl_base_cur = NULL; }
 	a->dim[AP_XPOS] = gw; a->dim[AP_YPOS] = gh; a->dim[AP_XANCHOR] = img_w; a->dim[AP_YANCHOR] = img_h;
 	if (prog < 0 || prog >= natl) return;
 	atl_block(&atl_words[prog], natl - prog, (float)(now_ms() - t0), a, 0);
@@ -897,6 +952,32 @@ static void atl_eval(int prog, unsigned t0, float img_w, float img_h, AtlState *
 static int cam_prog = -1; static unsigned cam_t0;   /* camera: an ATL program applied to the master layer */
 static float shake_x, shake_y;
 static float move_t = 1; static int move_warp;   /* TR_MOVE progress: images glide from their place in prev[] */
+/* file kind 8: dynamic text (template with \x01e<expr>\x02 interpolations) drawn from the font at w/10 px;
+ * ox/oy = the picture's own anchor (per mille), mapped like a picture's crop box onto the default anchor (0.5, 1.0) */
+static void expand(const char *src, char *out, int len);
+static int dyn_text(const FileRec *fr, char *buf, int n, float *w, float *h) {
+	int fi = fr->fmt < 12 && fonts[fr->fmt].n ? fr->fmt : 0; const Font *f = &fonts[fi];
+	int pct = f->size ? fr->w * 10 / f->size : 100; if (pct < 10) pct = 10; if (pct > 2000) pct = 2000;
+	int o = snprintf(buf, n, "%cz%d;", MK, pct);
+	expand(str[fr->path >= 0 && fr->path < nstr ? fr->path : nstr], buf + o, n - o);
+	*w = text_w(f, buf, NULL); *h = f->lineh * pct / 100.f;
+	return fi;
+}
+static void draw_dyn_text(const FileRec *fr, float x0, float y0, float zoom, unsigned a) {
+	char buf[160]; float w, h; int fi = dyn_text(fr, buf, sizeof buf, &w, &h);
+	const Font *f = &fonts[fi]; float k = h / (f->lineh ? f->lineh : 1);
+	float lw = w * zoom, lh = h * zoom;      /* logical box = the text: own anchor shifts it within */
+	float x = x0 + (0.5f - fr->ox / 1000.f) * lw, y = y0 + (1.0f - fr->oy / 1000.f) * lh;
+	if (lw > SCR_W - 8 && lw > 0) { float k = (SCR_W - 8) / lw; zoom *= k; x += lw * (1 - k) / 2; lw *= k; lh *= k; }   /* on-screen guard */
+	/* slid back inside when only a little is past an edge (the bigger PSP font); text mostly off screen is moving */
+	if (x + lw > SCR_W - 4 && x + lw - (SCR_W - 4) < lw / 3) x = SCR_W - 4 - lw;
+	if (x < 4 && 4 - x < lw / 3) x = 4;
+	if (y + lh > SCR_H - 2 && y + lh - (SCR_H - 2) < lh / 2) y = SCR_H - 2 - lh;
+	if (y < 2 && 2 - y < lh / 2) y = 2;
+	unsigned c = fr->color; c = (c & 0xFFFFFF) | ((((c >> 24) * a) / 255) << 24);
+	if (zoom != 1.f) { char b2[176]; snprintf(b2, sizeof b2, "%cz%d;%s", MK, (int)(zoom * 100), buf); draw_text(fi, x, y - f->asc * (1 - k * zoom), b2, NULL, c, 0); }
+	else draw_text(fi, x, y - f->asc * (1 - k), buf, NULL, c, 0);
+}
 static Shown prev[];
 static int nprev;     /* screen shake (hpunch/vpunch/Shake): offset of every shown image */
 static void draw_shown(const Shown *s, unsigned alpha_mul) {
@@ -911,6 +992,7 @@ static void draw_shown(const Shown *s, unsigned alpha_mul) {
 		int j0 = 0; while (j0 < t->n && !ent_active(t, s, j0)) j0++;
 		int f0i = j0 < t->n ? ent_file(t->e[j0].file) : -1;
 		FileRec *f0 = f0i >= 0 ? &files[f0i] : NULL;
+		atl_base_cur = atl_base_of(s->tag, s->layer);
 		atl_eval(-2 - s->place, s->t0, f0 ? f0->ow : 0, f0 ? f0->oh : 0, &as);
 		float zx = as.v[AP_ZOOM] * as.v[AP_XZOOM], zy = as.v[AP_ZOOM] * as.v[AP_YZOOM];
 		flip = zx < 0; blit_vflip_next = zy < 0; zoom = flip ? -zx : zx; zoom_y = zy < 0 ? -zy : zy;
@@ -921,8 +1003,10 @@ static void draw_shown(const Shown *s, unsigned alpha_mul) {
 		Ent *e = &t->e[j];
 		int ef = ent_file(e->file); if (ef < 0) continue;
 		FileRec *fr = &files[ef];
+		float fow = fr->ow, foh = fr->oh;
+		if (fr->kind == 8) { char tb[160]; dyn_text(fr, tb, sizeof tb, &fow, &foh); }
 		if (first) {
-			W = fr->ow * zoom; float H = fr->oh * zoom_y;
+			W = fow * zoom; float H = foh * zoom_y;
 			if (atl) {
 				as.dim[AP_XANCHOR] = W; as.dim[AP_YANCHOR] = H;
 				x0 = gx + atl_px(&as, AP_XPOS) + as.v[AP_XOFF] - (as.rel[AP_XANCHOR] ? as.v[AP_XANCHOR] * W : as.v[AP_XANCHOR] * zoom) + shake_x;
@@ -950,6 +1034,7 @@ static void draw_shown(const Shown *s, unsigned alpha_mul) {
 		unsigned a = (unsigned)(pl.alpha * alpha_mul / 1000);
 		if (a > 255) a = 255;
 		if (fr->kind == 1) { fill_rect(gx, gy, gw, gh, (fr->color & 0xFFFFFF) | ((((fr->color >> 24) * a) / 255) << 24)); continue; }
+		if (fr->kind == 8) { draw_dyn_text(fr, x0, y0, zoom, a); continue; }
 		if (fr->kind == 5 || fr->kind == 6) {
 			blit_flip = flip;
 			draw_movie_file(ef, x0, y0, zoom, a << 24 | 0xFFFFFF, s->t0);
@@ -983,7 +1068,11 @@ static void draw_scene(Shown *s, int n) {
 /* ------------------------------------------------------------------------------------------------ interpreter state */
 enum { ST_RUN, ST_SAY, ST_MENU, ST_PAUSE, ST_TRANS, ST_TITLE, ST_SYS, ST_SLOTS, ST_PREFS, ST_HISTORY, ST_END, ST_MOVIE, ST_SCREEN, ST_INPUT };
 /* screen.c (screen-language subset), included below */
-static int scr_op(const int *c); static void scr_draw(void); static void scr_title(void); static void scr_reset(void);
+static int scr_op(const int *c); static void scr_scene(int layer); static void scr_draw(void); static void scr_title(void); static void scr_reset(void);
+static int label_by_name(const char *nm); static void s_leave_call(void);
+static int act_mode, act_pc, act_state;      /* a screen action subroutine is running (OP_ARET returns to act_pc / act_state) */
+static int save_game(int slot);
+#define SLOTS 6               /* save slots (the last one takes the game's own renpy.save checkpoints) */
 static void scr_load(void); static int scr_input(void); static int scr_title_on;
 static int state = ST_TITLE, pc, interact_pc, stack[64], sp;
 /* say */
@@ -998,7 +1087,7 @@ static int say_wrap_w = SCR_W - 32;
 static int say_font_cur = 0;
 static int FD0, FC0;                  /* dialogue / choice fonts before the Text size preference */
 static int fsz(int f);
-static void apply_text_size(void);          /* font of the current speaker's dialogue (box height) */
+static void apply_text_size(void); static void say_paginate(void);          /* font of the current speaker's dialogue (box height) */
 #define BOX_LINES box_page_lines
 static int box_lines = 4;          /* say box height in lines (menus: just what the caption needs) */
 /* lists (script menus, title, system menu, slots, preferences) */
@@ -1008,6 +1097,7 @@ static List list;
 static int choice_first;              /* first row of the choice scroll window (reset per menu) */
 static unsigned choice_cut; static int choice_cut_seen = -1;   /* choices whose text did not fit (should stay 0) */
 static int menu_caption_char = -1, menu_caption = -1;
+static char menu_cap_dyn[2048];          /* an `extend` caption: the line said last (run time) + the extension */
 static int back_state, slots_saving;
 /* pause / transition */
 static unsigned pause_until; static int pause_click;
@@ -1035,119 +1125,165 @@ static int nvl_n, nvl_c[24], nvl_t[24];                    /* NVL page entries (
 /* renpy.movie_cutscene */
 static int cut_file = -1, cut_stopm; static MusicReq cut_music;
 
-/* ---- lists / sets (flag 2) and dicts (flag 3, key/value pairs): each list variable owns one pool entry; literals
- * use a small ring of temporaries; assigning copies into the variable's own entry */
-typedef struct { int n, cap; int *v; unsigned char *f; } VList;
-#define NVL 192
-#define VL_TMP0 176                      /* 176..191: temporaries */
-static VList vl[NVL]; static int vl_used, vl_tmp;
-static void vl_push(int id, int v, int f) {
-	VList *l = &vl[id];
-	if (l->n == l->cap) { int c = l->cap ? l->cap * 2 : 8; int *nv = realloc(l->v, c * 4); unsigned char *nf = realloc(l->f, c); if (!nv || !nf) return; l->v = nv; l->f = nf; l->cap = c; }
-	l->v[l->n] = v; l->f[l->n] = (unsigned char)f; l->n++;
-}
-static int vl_tmp_new(void) { int id = VL_TMP0 + (vl_tmp++ % (NVL - VL_TMP0)); vl[id].n = 0; return id; }
-static int vl_same(int a, int af, int b, int bf) {
-	if (af == 1 && bf == 1) return a == b || !strcmp(str[a < nstr && a >= 0 ? a : nstr], str[b < nstr && b >= 0 ? b : nstr]);
-	return a == b && (af == 1) == (bf == 1);
-}
-static int vl_find(int id, int kind, int v, int f) {     /* index of v (dict: of the key), -1 */
-	VList *l = &vl[id]; int step = kind == 3 ? 2 : 1;
-	for (int i = 0; i < l->n; i += step) if (vl_same(l->v[i], l->f[i], v, f)) return i;
-	return -1;
-}
-static int var_own_list(int var) {        /* the pool entry a list variable writes into */
-	if (var_list[var] < 0 && vl_used < VL_TMP0) var_list[var] = vl_used++;
-	return var_list[var] >= 0 ? var_list[var] : VL_TMP0;
-}
-static void vl_copy(int dst, int src) { if (dst == src) return; vl[dst].n = 0; for (int i = 0; i < vl[src].n; i++) vl_push(dst, vl[src].v[i], vl[src].f[i]); }
-void var_list_reset(int var) {     /* back to its default value */
-	int k = var_init[var];
-	if (k < 0 || k >= nlinit) return;
-	int id = var_own_list(var); vl[id].n = 0;
-	for (int i = 0; i < linit_n[k]; i++) vl_push(id, linit_v[k][i], linit_f[k][i]);
-	vars[var] = id; var_str[var] = linit_kind[k];
-}
+/* ---- lists / sets (flag 2), dicts (flag 3, key/value pairs) and objects: heap handles (pyobj.c) */
+static float vf(int v, int f); static int vi(int v, int f);
 static int expr_id;                       /* a list result's pool entry */
 
-static int eval(int e) {
-	int st[32], sf[32], n = 0;
+static float vf(int v, int f) { union { int i; float f; } u; if (f != 4) return (float)v; u.i = v; return u.f; }
+static int fv(float x) { union { int i; float f; } u; u.f = x; return u.i; }
+static int vi(int v, int f) { return f == 4 ? (int)vf(v, 4) : v; }          /* a value as an int (indices, ms) */
+#include "pyobj.c"
+void var_list_reset(int var) {     /* back to its default value: a new list / dict */
+	int k = var_init[var];
+	if (k < 0 || k >= nlinit) return;
+	int id = h_new(linit_kind[k], -1, linit_n[k]);
+	for (int i = 0; i < linit_n[k]; i++) h_push(id, linit_v[k][i], linit_f[k][i]);
+	vars[var] = id; var_str[var] = linit_kind[k];
+}
+static int eval_core(int e, int *st, int *sf, int *pn);
+static int eval(int e) {         /* the stack is a GC root while it runs (method calls inside may collect) */
+	int st[32], sf[32], n = 0, r;
+	expr_id = 0; expr_str = 0;
+	if (es_depth < 48) { es_v[es_depth] = st; es_f[es_depth] = sf; es_n[es_depth] = &n; }
+	es_depth++;
+	r = eval_core(e, st, sf, &n);
+	es_depth--;
+	return r;
+}
+static int eval_core(int e, int *st, int *sf, int *pn) {
+#define n (*pn)
 	for (;;) {
 		int op = exprs[e++];
 		switch (op) {
 		case E_END: expr_str = n ? sf[n - 1] : 0; expr_id = n ? st[n - 1] : 0;
-			if (n && sf[n - 1] >= 2) return vl[st[n - 1] & (NVL - 1)].n;            /* a list is true when not empty */
+			if (n && sf[n - 1] != 0 && sf[n - 1] != 1 && sf[n - 1] != 4) return truth(st[n - 1], sf[n - 1]);   /* a list is true when not empty, an object always */
 			return n ? st[n - 1] : 0;
-		case E_INT: case E_STR: if (n < 32) { sf[n] = op == E_STR; st[n++] = exprs[e]; } e++; break;
+		case E_INT: case E_STR: case E_FLT: if (n < 32) { sf[n] = op == E_STR ? 1 : op == E_FLT ? 4 : 0; st[n++] = exprs[e]; } e++; break;
 		case E_VAR: if (n < 32) { int v = exprs[e]; sf[n] = v < nvar ? var_str[v] : 0; st[n++] = v < nvar ? vars[v] : 0; } e++; break;
-		case E_NOT: if (n) { st[n - 1] = !st[n - 1]; sf[n - 1] = 0; } break;
-		case E_NEG: if (n) { st[n - 1] = -st[n - 1]; sf[n - 1] = 0; } break;
+		case E_NOT: if (n) { st[n - 1] = !truth(st[n - 1], sf[n - 1]); sf[n - 1] = 0; } break;
+		case E_NEG: if (n) { if (sf[n - 1] == 4) st[n - 1] ^= (int)0x80000000; else { st[n - 1] = -st[n - 1]; sf[n - 1] = 0; } } break;
+		case E_TIME: if (n < 32) { sf[n] = 0; st[n++] = (int)(sceKernelGetSystemTimeWide() / 1000000); } break;
+		case E_SHUFFLE: if (n && sf[n - 1] == 2 && h_ok(st[n - 1], 2)) { HObj *l = H(st[n - 1]);
+			for (int i = l->cnt - 1; i > 0; i--) { int j = (int)((unsigned)rand() % (unsigned)(i + 1)), tv = l->v[i]; unsigned char tf = l->f[i]; l->v[i] = l->v[j]; l->f[i] = l->f[j]; l->v[j] = tv; l->f[j] = tf; }
+			expr_id = st[n - 1]; } break;
+		case E_PICK: if (n && sf[n - 1] == 2) { HObj *l = H(st[n - 1]);
+			if (l->cnt) { int j = (int)((unsigned)rand() % (unsigned)l->cnt); st[n - 1] = l->v[j]; sf[n - 1] = l->f[j]; } else { st[n - 1] = 0; sf[n - 1] = 0; } } break;
 		case E_PLAYING: if (n < 32) { int ch = exprs[e++]; sf[n] = 0; st[n++] = vn_stream_playing(ch == 2 ? VN_VOICE : VN_MUSIC) ? 1 : 0; } else e++; break;
-		case E_RAND: if (n >= 2) { int b = st[--n], a = st[n - 1]; unsigned span = (unsigned)b - (unsigned)a + 1; st[n - 1] = b >= a ? a + (int)(span ? (unsigned)rand() % span : (unsigned)rand()) : a; sf[n - 1] = 0; } break;
+		case E_RAND: if (n >= 2) { int b = vi(st[n - 1], sf[n - 1]), a = vi(st[n - 2], sf[n - 2]); n--; unsigned span = (unsigned)b - (unsigned)a + 1; st[n - 1] = b >= a ? a + (int)(span ? (unsigned)rand() % span : (unsigned)rand()) : a; sf[n - 1] = 0; } break;
 		case E_CHOICE: { int k = exprs[e++]; if (k > 0 && n >= k) { int pick = n - k + (int)((unsigned)rand() % (unsigned)k); st[n - k] = st[pick]; sf[n - k] = sf[pick]; n -= k - 1; } break; }
 		case E_LIST: case E_DICT: {
 			int k = exprs[e++], cnt = op == E_DICT ? k * 2 : k; if (n < cnt) return 0;
-			int id = vl_tmp_new(); n -= cnt;
-			for (int i = 0; i < cnt; i++) vl_push(id, st[n + i], sf[n + i]);
-			st[n] = id; sf[n] = op == E_DICT ? 3 : 2; n++; break; }
+			int id = h_new(op == E_DICT ? 3 : 2, -1, cnt);       /* the items stay on the (rooted) stack meanwhile */
+			for (int i = 0; i < cnt; i++) h_push(id, st[n - cnt + i], sf[n - cnt + i]);
+			n -= cnt; st[n] = id; sf[n] = op == E_DICT ? 3 : 2; n++; break; }
 		case E_IN: {
 			if (n < 2) return 0;
 			int c = st[--n], cf = sf[n], a = st[n - 1], af = sf[n - 1], r = 0;
-			if (cf >= 2) r = vl_find(c & (NVL - 1), cf, a, af) >= 0;
+			if (cf == 2 || cf == 3) r = h_find(c, cf, a, af) >= 0;
+			else if (cf == 5) r = h_ok(c, 5) && af == 1 && attr_find(c, a) >= 0;
 			else if (cf == 1 && af == 1) r = strstr(str[c < nstr && c >= 0 ? c : nstr], str[a < nstr && a >= 0 ? a : nstr]) != NULL;
 			st[n - 1] = r; sf[n - 1] = 0; break; }
 		case E_LEN:
-			if (n) { int c = st[n - 1], cf = sf[n - 1]; st[n - 1] = cf >= 2 ? vl[c & (NVL - 1)].n / (cf == 3 ? 2 : 1) : cf == 1 ? (int)strlen(str[c < nstr && c >= 0 ? c : nstr]) : 0; sf[n - 1] = 0; }
+			if (n) { int c = st[n - 1], cf = sf[n - 1]; st[n - 1] = cf == 2 || cf == 3 ? H(c)->cnt / (cf == 3 ? 2 : 1) : cf == 1 ? (int)strlen(str[c < nstr && c >= 0 ? c : nstr]) : 0; sf[n - 1] = 0; }
 			break;
 		case E_INDEX: {
 			if (n < 2) return 0;
 			int k = st[--n], kf = sf[n], c = st[n - 1], cf = sf[n - 1], v = 0, f = 0;
-			if (cf == 2) { VList *l = &vl[c & (NVL - 1)]; if (k < 0) k += l->n; if (k >= 0 && k < l->n) { v = l->v[k]; f = l->f[k]; } }
-			else if (cf == 3) { int i = vl_find(c & (NVL - 1), 3, k, kf); if (i >= 0) { v = vl[c & (NVL - 1)].v[i + 1]; f = vl[c & (NVL - 1)].f[i + 1]; } }
+			if (kf == 4 && cf == 2) { k = vi(k, 4); kf = 0; }
+			if (cf == 2) { HObj *l = H(c); if (k < 0) k += l->cnt; if (k >= 0 && k < l->cnt) { v = l->v[k]; f = l->f[k]; } }
+			else if (cf == 3) { int i = h_find(c, 3, k, kf); if (i >= 0) { v = H(c)->v[i + 1]; f = H(c)->f[i + 1]; } }
+			else if (cf == 1) { const char *t = S_(c); int l = strlen(t); if (k < 0) k += l; if (k >= 0 && k < l) { n++; v = rs_new(t + k, 1); n--; f = 1; } }
 			st[n - 1] = v; sf[n - 1] = f; break; }
 		case E_APPEND: case E_ADD: case E_REMOVE: case E_SETITEM: case E_CLEAR: {
 			int need = op == E_SETITEM ? 3 : op == E_CLEAR ? 1 : 2; if (n < need) return 0;
 			int base = n - need, c = st[base], cf = sf[base];
-			if (cf < 2) { cf = op == E_SETITEM && sf[base + 1] == 1 ? 3 : 2; c = vl_tmp_new(); }   /* None -> a new list */
-			int id = c & (NVL - 1); VList *l = &vl[id];
-			if (op == E_CLEAR) l->n = 0;
-			else if (op == E_APPEND) vl_push(id, st[base + 1], sf[base + 1]);
-			else if (op == E_ADD) { if (vl_find(id, cf, st[base + 1], sf[base + 1]) < 0) vl_push(id, st[base + 1], sf[base + 1]); }
+			if (cf != 2 && cf != 3) { cf = op == E_SETITEM && sf[base + 1] == 1 ? 3 : 2; c = h_new(cf, -1, 4); st[base] = c; sf[base] = cf; }   /* None -> a new list */
+			if (!h_ok(c, cf)) { n = base + 1; break; }
+			int w = cf == 3 ? 2 : 1;
+			if (op == E_CLEAR) hp[c].cnt = 0;
+			else if (op == E_APPEND) h_push(c, st[base + 1], sf[base + 1]);
+			else if (op == E_ADD) { if (h_find(c, cf, st[base + 1], sf[base + 1]) < 0) h_push(c, st[base + 1], sf[base + 1]); }
 			else if (op == E_REMOVE) {
-				int i = vl_find(id, cf, st[base + 1], sf[base + 1]), w = cf == 3 ? 2 : 1;
-				if (i >= 0) { memmove(&l->v[i], &l->v[i + w], (l->n - i - w) * 4); memmove(&l->f[i], &l->f[i + w], l->n - i - w); l->n -= w; }
+				int i = h_find(c, cf, st[base + 1], sf[base + 1]); HObj *l = &hp[c];
+				if (i >= 0) { memmove(&l->v[i], &l->v[i + w], (l->cnt - i - w) * 4); memmove(&l->f[i], &l->f[i + w], l->cnt - i - w); l->cnt -= w; }
 			} else {
-				if (cf == 3) { int i = vl_find(id, 3, st[base + 1], sf[base + 1]); if (i >= 0) { l->v[i + 1] = st[base + 2]; l->f[i + 1] = sf[base + 2]; } else { vl_push(id, st[base + 1], sf[base + 1]); vl_push(id, st[base + 2], sf[base + 2]); } }
-				else { int k = st[base + 1]; if (k < 0) k += l->n; if (k >= 0 && k < l->n) { l->v[k] = st[base + 2]; l->f[k] = sf[base + 2]; } }
+				if (cf == 3) { int i = h_find(c, 3, st[base + 1], sf[base + 1]); if (i >= 0) { hp[c].v[i + 1] = st[base + 2]; hp[c].f[i + 1] = sf[base + 2]; } else { h_push(c, st[base + 1], sf[base + 1]); h_push(c, st[base + 2], sf[base + 2]); } }
+				else { HObj *l = &hp[c]; int k = vi(st[base + 1], sf[base + 1]); if (k < 0) k += l->cnt; if (k >= 0 && k < l->cnt) { l->v[k] = st[base + 2]; l->f[k] = sf[base + 2]; } }
 			}
-			n = base; st[n] = id; sf[n] = cf; n++; break; }
+			n = base + 1; break; }
 		case E_BIN: {
 			int k = exprs[e++]; if (n < 2) return 0;
 			int b = st[--n], a = st[n - 1], r = 0;
-			if (sf[n] && sf[n - 1] && (k == 6 || k == 7)) r = (k == 6) == !strcmp(str[a < nstr ? a : nstr], str[b < nstr ? b : nstr]);
-			else switch (k) {
-			case 1: r = a + b; break; case 2: r = a - b; break; case 3: r = a * b; break; case 4: r = b ? a / b : 0; break;
-			case 5: r = b ? a % b : 0; break; case 6: r = a == b; break; case 7: r = a != b; break; case 8: r = a < b; break;
-			case 9: r = a <= b; break; case 10: r = a > b; break; case 11: r = a >= b; break; case 12: r = a && b; break; case 13: r = a || b; break;
+			if (k == 12 || k == 13) {          /* and / or: the deciding operand (Python) */
+				int ta = truth(a, sf[n - 1]);
+				if ((k == 12) == (ta != 0)) { st[n - 1] = b; sf[n - 1] = sf[n]; }
+				break;
+			}
+			if (k == 6 || k == 7) { r = v_eq(a, sf[n - 1], b, sf[n], 0); st[n - 1] = k == 6 ? r : !r; sf[n - 1] = 0; break; }
+			if ((sf[n] == 4 || sf[n - 1] == 4)) {          /* float arithmetic / comparison */
+				float x = vf(a, sf[n - 1]), y = vf(b, sf[n]), z = 0; int isf = 1;
+				switch (k) {
+				case 1: z = x + y; break; case 2: z = x - y; break; case 3: z = x * y; break; case 4: z = y != 0 ? x / y : 0; break;
+				case 14: z = y != 0 ? floorf(x / y) : 0; break; case 5: z = y != 0 ? x - floorf(x / y) * y : 0; break;
+				case 15: z = x < y ? x : y; break; case 16: z = x > y ? x : y; break;
+				default: isf = 0; r = k == 8 ? x < y : k == 9 ? x <= y : k == 10 ? x > y : k == 11 ? x >= y : 0;
+				}
+				if (isf) { st[n - 1] = fv(z); sf[n - 1] = 4; break; }
+				st[n - 1] = r; sf[n - 1] = 0; break;
+			}
+			if (k == 1 && sf[n] == 2 && sf[n - 1] == 2) {        /* list + list: a new list */
+				n++; int id = h_new(2, -1, H(a)->cnt + H(b)->cnt); n--;      /* b stays rooted while allocating */
+				for (int i = 0; i < H(a)->cnt; i++) h_push(id, H(a)->v[i], H(a)->f[i]);
+				for (int i = 0; i < H(b)->cnt; i++) h_push(id, H(b)->v[i], H(b)->f[i]);
+				st[n - 1] = id; sf[n - 1] = 2; break;
+			}
+			if (sf[n - 1] == 1 && (sf[n] == 1 && k == 1)) {          /* run-time strings: a + b */
+				n++; SB sb = { 0 }; sb_put(&sb, S_(a), -1); sb_put(&sb, S_(b), -1); int r2 = sb_done(&sb); n--;
+				st[n - 1] = r2; sf[n - 1] = 1; break;
+			}
+			if (k == 3 && ((sf[n - 1] == 1 && sf[n] == 0) || (sf[n - 1] == 0 && sf[n] == 1))) {     /* "ab" * 3 */
+				int s0 = sf[n - 1] == 1 ? a : b, c0 = sf[n - 1] == 1 ? b : a; n++; SB sb = { 0 };
+				for (int i = 0; i < c0 && i < 4096; i++) sb_put(&sb, S_(s0), -1);
+				int r2 = sb_done(&sb); n--; st[n - 1] = r2; sf[n - 1] = 1; break;
+			}
+			if (k == 5 && sf[n - 1] == 1) { n++; int r2 = str_percent(a, b, sf[n - 1]); n--; st[n - 1] = r2; sf[n - 1] = 1; break; }   /* "fmt" % args */
+			if (sf[n] == 1 && sf[n - 1] == 1 && k >= 8 && k <= 11) { int c = strcmp(str[a >= 0 && a < nstr ? a : nstr], str[b >= 0 && b < nstr ? b : nstr]); r = k == 8 ? c < 0 : k == 9 ? c <= 0 : k == 10 ? c > 0 : c >= 0; st[n - 1] = r; sf[n - 1] = 0; break; }
+			switch (k) {
+			case 1: r = a + b; break; case 2: r = a - b; break; case 3: r = a * b; break; case 4: case 14: r = b ? a / b - ((a % b) && ((a < 0) != (b < 0))) : 0; break;     /* Python floors (2.x int division) */
+			case 5: r = b ? a % b + (((a % b) && ((a < 0) != (b < 0))) ? b : 0) : 0; break; case 8: r = a < b; break;
+			case 9: r = a <= b; break; case 10: r = a > b; break; case 11: r = a >= b; break;
+			case 15: r = a < b ? a : b; break; case 16: r = a > b ? a : b; break;      /* min / max */
 			}
 			st[n - 1] = r; sf[n - 1] = 0; break; }
-		default: return 0;
+		default:
+			e = py_op(op, e, st, sf, pn);
+			if (e < 0) return 0;
+			break;
 		}
 	}
+#undef n
 }
+static int eval_v(int e, int *f) { eval(e); *f = expr_str; return expr_id; }    /* the value itself (lists: the handle) */
 
 /* text with \x01<var>\x02 interpolations expanded */
 static void expand(const char *src, char *out, int len) {
 	int o = 0;
 	while (*src && o < len - 1) {
 		if (*src == 1) {
-			int v = atoi(src + 1);
+			int isx = src[1] == 'e', v = atoi(src + 1 + isx);     /* \x01<var>\x02 or \x01e<expression>\x02 */
 			while (*src && *src != 2) src++;
 			if (*src) src++;
-			char num[16]; const char *val = num;
-			if (v >= 0 && v < nvar && var_str[v]) val = str[vars[v] >= 0 && vars[v] < nstr ? vars[v] : nstr];
+			char num[160]; const char *val = num;
+			if (isx) { int r = v >= 0 && v < nexpr ? eval(v) : 0; if (expr_str == 1) val = str[expr_id >= 0 && expr_id < nstr ? expr_id : nstr]; else if (expr_str == 4) snprintf(num, sizeof num, "%g", vf(r, 4)); else if (expr_str) v_repr(expr_id, expr_str, num, sizeof num, 0); else snprintf(num, sizeof num, "%d", r); }
+			else if (v >= 0 && v < nvar && var_str[v] == 4) snprintf(num, sizeof num, "%g", vf(vars[v], 4));
+			else if (v >= 0 && v < nvar && var_str[v] == 1) val = str[vars[v] >= 0 && vars[v] < nstr ? vars[v] : nstr];
+			else if (v >= 0 && v < nvar && var_str[v]) v_repr(vars[v], var_str[v], num, sizeof num, 0);
 			else snprintf(num, sizeof num, "%d", v >= 0 && v < nvar ? vars[v] : 0);
-			while (*val && o < len - 1) out[o++] = *val++;
+			while (*val && o < len - 1) {       /* text tags inside a value ({w=0.5}, {b}): dropped; {{ is a brace */
+				if (val[0] == '{' && val[1] == '{') { out[o++] = '{'; val += 2; continue; }
+				if (val[0] == '{') { const char *q = strchr(val, '}'); if (q) { val = q + 1; continue; } }
+				out[o++] = *val++;
+			}
 		} else out[o++] = *src++;
 	}
 	out[o] = 0;
@@ -1245,12 +1381,23 @@ static const char *say_lim(void) {
 	return p;
 }
 static const char *page_end(void) { int last = (say_page + 1) * say_ps; if (last > nlines) last = nlines; return last > 0 ? le[last - 1] : say_buf; }
+/* pages share the lines evenly (5 lines in a 4-line box: 3 + 2, not 4 + a lone line). Text the game places freely
+ * (what_style with its own position, e.g. STP's Princess) is not in the dialogue box: like Ren'Py it shows all at
+ * once and grows downward (the on-screen guard slides it up); pages only when it is taller than the screen */
+static void say_paginate(void) {
+	const SayRow *r = say_row(say_char);
+	if (r && r->y != -99999) {
+		int lh = fonts[say_font_cur].lineh, fit = lh > 0 ? (SCR_H - 4) / lh : 1; if (fit < 1) fit = 1;
+		int pages = (nlines + fit - 1) / fit; say_ps = pages > 1 ? (nlines + pages - 1) / pages : (nlines > 0 ? nlines : 1);
+		return;
+	}
+	int pages = (nlines + box_page_lines - 1) / box_page_lines; say_ps = pages > 1 ? (nlines + pages - 1) / pages : box_page_lines;
+}
 static void start_say(int c, int text) {
 	say_char = c; say_text = text; say_page = 0; say_start = now_ms();
 	expand(str[text], say_buf, sizeof say_buf);
 	{ SayCol k = say_col(c, 0); int nv = c >= 0 && c < nchar && chars[c].nvl; say_font_cur = k.font; nlines = wrap(nv ? FD : k.font, say_buf, nv ? SCR_W - 48 : k.w, ls, le); }
-	/* pages share the lines evenly (5 lines in a 4-line box: 3 + 2, not 4 + a lone line) */
-	{ int pages = (nlines + box_page_lines - 1) / box_page_lines; say_ps = pages > 1 ? (nlines + pages - 1) / pages : box_page_lines; }
+	say_paginate();
 	say_seg = say_buf; say_hold_seen = NULL;
 	for (const char *q = say_buf; *q;) { if (*q == MK) { if (q[1] == 'f') say_seg = q + 2; q = mk_step(q, NULL); } else q++; }   /* {fast} */
 	hist[hist_head].c = c; hist[hist_head].text = text; hist_head = (hist_head + 1) % HIST; if (nhist < HIST) nhist++;
@@ -1269,61 +1416,142 @@ static void build_menu(int at) {
 		if (strlen(list.buf[list.n]) + 1 >= LISTBUF) { static int w; if (w++ < 4) lr_printf("warn", "choice text longer than %d bytes cut: %.40s", LISTBUF, src); }
 		list.text[list.n] = list.buf[list.n]; list.val[list.n] = it[i * 3 + 2]; list.n++;
 	}
-	menu_caption_char = code[at + 1]; menu_caption = code[at + 2];
+	menu_caption_char = code[at + 1]; menu_caption = code[at + 2]; menu_cap_dyn[0] = 0;
+	if (menu_caption_char <= -2) {            /* extend "...": Ren'Py re-shows whoever spoke last, wherever that was */
+		int stat = -3 - menu_caption_char;    /* the textually preceding speaker: fallback when nothing was said yet */
+		menu_caption_char = stat;
+		if (say_text >= 0 && menu_caption >= 0 && menu_caption < nstr) {
+			const char *raw = str[menu_caption], *ext = NULL;
+			for (const char *q = raw; *q; q++) if (*q == MK && q[1] == 'f') ext = q + 2;     /* the converter's join point */
+			expand(str[say_text], menu_cap_dyn, sizeof menu_cap_dyn);
+			if (ext && *ext) { size_t l = strlen(menu_cap_dyn); if (l + 3 < sizeof menu_cap_dyn) { menu_cap_dyn[l] = MK; menu_cap_dyn[l + 1] = 'f'; expand(ext, menu_cap_dyn + l + 2, sizeof menu_cap_dyn - l - 2); } }
+			menu_caption_char = say_char;
+			if (!menu_cap_dyn[0]) { menu_cap_dyn[0] = ' '; menu_cap_dyn[1] = 0; }
+		}
+	}
+}
+static const char *menu_cap_text(void) {    /* the caption shown with the menu (whole: no 256-byte xs() buffer) */
+	static char b[2048];
+	if (menu_cap_dyn[0]) return menu_cap_dyn;
+	expand(str[menu_caption >= 0 && menu_caption < nstr ? menu_caption : nstr], b, sizeof b); return b;
 }
 
 /* ---- renpy.input: on-screen keyboard. INPUT var slot prompt default maxlen; d-pad + Cross types, Circle/Square
- * delete, Triangle = space, Start = done. The text goes into the slot string; saves carry the slot strings. */
-static char in_buf[64]; static int in_len, in_max, in_var, in_slot, in_prompt, in_row, in_col;
-static const char *KB[5] = { "ABCDEFGHIJKLM", "NOPQRSTUVWXYZ", "abcdefghijklm", "nopqrstuvwxyz", "0123456789.-'" };
+ * delete, Triangle = space, Start = done. The text goes into the slot string; saves carry the slot strings.
+ * Screen `input value X` fields use the same keyboard (in_scr): Start / OK -> X.set_text(text), X.enter(). */
+#define KB_ROWS 6
+static char in_buf[304]; static int in_len, in_max, in_var, in_slot, in_prompt, in_row, in_col;
+static int in_scr, in_obj, in_back, in_allow = -1, in_excl = -1;
+static const char *KB[KB_ROWS] = { "ABCDEFGHIJKLM", "NOPQRSTUVWXYZ", "abcdefghijklm", "nopqrstuvwxyz", "0123456789.-'", "_!?,:;@#&()/+" };
+static int in_ok_char(char ch) {
+	if (in_allow >= 0 && !strchr(S_(in_allow), ch)) return 0;
+	if (in_excl >= 0 && strchr(S_(in_excl), ch)) return 0;
+	return 1;
+}
 static void input_begin(const int *c) {
+	in_scr = 0; in_allow = in_excl = -1;
 	in_var = c[1]; in_slot = c[2]; in_prompt = c[3]; in_max = c[5] < 1 ? 1 : c[5] > 60 ? 60 : c[5];
 	snprintf(in_buf, sizeof in_buf, "%s", xs(c[4])); in_len = strlen(in_buf); if (in_len > in_max) in_buf[in_len = in_max] = 0;
 	in_row = 0; in_col = 0;
 }
+static int py_mcall(int obj, int objf, const char *name, int *cache, const int *av, const unsigned char *af, int na, int *rf);
+static void input_begin_screen(int obj, const char *text, int maxlen, int allow, int excl) {
+	in_scr = 1; in_obj = obj; in_back = state; in_allow = allow; in_excl = excl; in_prompt = -1;
+	in_max = maxlen < 1 ? 60 : maxlen > (int)sizeof in_buf - 1 ? (int)sizeof in_buf - 1 : maxlen;
+	snprintf(in_buf, sizeof in_buf, "%s", text); in_len = strlen(in_buf); if (in_len > in_max) in_buf[in_len = in_max] = 0;
+	in_row = 0; in_col = 0;
+	for (int r = 0; r < KB_ROWS; r++) { const char *q = KB[r]; int c2 = 0; while (q[c2] && !in_ok_char(q[c2])) c2++; if (q[c2]) { in_row = r; in_col = c2; break; } }   /* the cursor on the first key it may type */
+	lr_printf("input", "screen field opened (max %d)", in_max);
+	set_state(ST_INPUT);
+}
 static void input_done(void) {
+	if (in_scr) {          /* screen field: value.set_text(text), then value.enter(); the keyboard closes either way */
+		static int c_set = -2, c_enter = -2; int rf;
+		int obj = in_obj; in_focus = in_focus_f = 0; in_scr = 0;
+		tmp_s[ntmp_s = 0] = 0;
+		int sid = rs_new(in_buf, in_len); tmp_s[0] = sid; ntmp_s = 1;
+		int a = sid; unsigned char af = 1;
+		tmp_root[ntmp] = obj; tmp_rootf[ntmp++] = VT_OBJ;
+		py_mcall(obj, VT_OBJ, "set_text", &c_set, &a, &af, 1, &rf);
+		ntmp_s = 0;
+		set_state(in_back);
+		py_mcall(obj, VT_OBJ, "enter", &c_enter, NULL, NULL, 0, &rf);
+		if (ntmp) ntmp--;
+		scr_flush_deferred();
+		lr_printf("input", "%s", in_buf);
+		return;
+	}
 	if (in_slot >= 0 && in_slot < nstr) {
-		memcpy(str[in_slot], in_buf, in_len + 1);
+		memcpy(str[in_slot], in_buf, (in_len < 63 ? in_len : 63) + 1); str[in_slot][63] = 0;
 		if (in_var >= 0 && in_var < nvar) { vars[in_var] = in_slot; var_str[in_var] = 1; if (is_pers && is_pers[in_var]) pers_dirty = 1; }
 	}
 	lr_printf("input", "%s", in_buf);
 	pc = interact_pc + 6; set_state(ST_RUN);
 }
+static void input_type(char ch) { if (in_len < in_max && in_ok_char(ch)) { in_buf[in_len++] = ch; in_buf[in_len] = 0; } }
 static void input_key(void) {
-	if (in_row < 5) { if (in_len < in_max) { in_buf[in_len++] = KB[in_row][in_col]; in_buf[in_len] = 0; } }
-	else if (in_col < 4) { if (in_len < in_max) { in_buf[in_len++] = ' '; in_buf[in_len] = 0; } }
+	if (in_row < KB_ROWS) input_type(KB[in_row][in_col]);
+	else if (in_col < 4) input_type(' ');
 	else if (in_col < 8) { if (in_len) in_buf[--in_len] = 0; }
 	else input_done();
 }
 static void draw_input(void) {
 	fill_rect(36, 22, SCR_W - 72, SCR_H - 44, 0xE0101010);
-	const char *pr = xs(in_prompt); const char *a[MAXLINES], *b[MAXLINES];
+	const char *pr = in_prompt >= 0 ? xs(in_prompt) : ""; const char *a[MAXLINES], *b[MAXLINES];
 	int n = wrap(FD, pr, SCR_W - 96, a, b); if (n > 3) n = 3;
 	for (int i = 0; i < n; i++) draw_line(FD, 48, 30 + i * fonts[FD].lineh, pr, a[i], b[i], 0xFFFFFFFF, 1);
-	int fy = 30 + 3 * fonts[FD].lineh + 4;
+	int fy = 30 + (in_scr ? 0 : 3 * fonts[FD].lineh) + 4;
 	fill_rect(48, fy, SCR_W - 96, fonts[FD].lineh + 6, 0xFF303030);
-	char shown[72]; snprintf(shown, sizeof shown, "%s%s", in_buf, (now_ms() / 400) & 1 ? "_" : " ");
+	char shown[72]; int sk = in_len > 60 ? in_len - 60 : 0; snprintf(shown, sizeof shown, "%s%s", in_buf + sk, (now_ms() / 400) & 1 ? "_" : " ");
 	draw_text(FD, 54, fy + 3, shown, NULL, 0xFFFFFFFF, 1);
 	int cw = 26, ch = 18, x0 = (SCR_W - 13 * cw) / 2, y0 = fy + fonts[FD].lineh + 14;
-	for (int r = 0; r < 6; r++) for (int col = 0; col < 13; col++) {
-		if (r == 5 && col != 0 && col != 4 && col != 8) continue;
-		int w = r < 5 ? cw : col == 8 ? 5 * cw : 4 * cw;
-		int sel = r == in_row && (r < 5 ? col == in_col : (in_col < 4 ? 0 : in_col < 8 ? 4 : 8) == col);
+	if (in_scr) ch = 16;
+	for (int r = 0; r <= KB_ROWS; r++) for (int col = 0; col < 13; col++) {
+		if (r == KB_ROWS && col != 0 && col != 4 && col != 8) continue;
+		int w = r < KB_ROWS ? cw : col == 8 ? 5 * cw : 4 * cw;
+		int sel = r == in_row && (r < KB_ROWS ? col == in_col : (in_col < 4 ? 0 : in_col < 8 ? 4 : 8) == col);
 		float x = x0 + col * cw, y = y0 + r * (ch + 2);
-		fill_rect(x + 1, y, w - 2, ch, sel ? 0xFF4080E0 : 0xFF404040);
-		char t[8]; if (r < 5) { t[0] = KB[r][col]; t[1] = 0; } else snprintf(t, sizeof t, "%s", col == 0 ? "Space" : col == 4 ? "Del" : "OK");
-		draw_text(FU, x + (w - text_w(&fonts[FU], t, NULL)) / 2, y + (ch - fonts[FU].lineh) / 2, t, NULL, 0xFFFFFFFF, 0);
+		int on = r < KB_ROWS ? in_ok_char(KB[r][col]) : col != 0 || in_ok_char(' ');
+		fill_rect(x + 1, y, w - 2, ch, sel ? 0xFF4080E0 : on ? 0xFF404040 : 0xFF282828);
+		char t[8]; if (r < KB_ROWS) { t[0] = KB[r][col]; t[1] = 0; } else snprintf(t, sizeof t, "%s", col == 0 ? "Space" : col == 4 ? "Del" : "OK");
+		draw_text(FU, x + (w - text_w(&fonts[FU], t, NULL)) / 2, y + (ch - fonts[FU].lineh) / 2, t, NULL, on ? 0xFFFFFFFF : 0xFF707070, 0);
 	}
-	draw_text(FU, x0, y0 + 6 * (ch + 2) + 2, "X type  O del  /\\ space  START done", NULL, 0xFFB0B0B0, 0);
+	draw_text(FU, x0, y0 + (KB_ROWS + 1) * (ch + 2) + 2, "X type  O del  /\\ space  START done", NULL, 0xFFB0B0B0, 0);
 }
 
+/* OP_SHOW with a new ATL program: the image's current state becomes the program's starting point */
+static void atl_inherit(int tag, int place, int layer) {
+	AtlBase *b = atl_base_of(tag, layer);
+	int i = find_shown(shown, nshown, tag, layer);
+	if (place >= -1) return;                          /* a static place / no transform: kept as before */
+	if (i < 0) { if (b) b->valid = 0; return; }       /* newly shown: Ren'Py's defaults */
+	AtlBase nb; memset(&nb, 0, sizeof nb); nb.tag = tag; nb.layer = layer; nb.valid = 1;
+	Shown *s = &shown[i];
+	if (s->place < -1) {
+		AtlState as; atl_base_cur = b; atl_eval(-2 - s->place, s->t0, 0, 0, &as);
+		memcpy(nb.v, as.v, sizeof nb.v); memcpy(nb.rel, as.rel, sizeof nb.rel);
+	} else {
+		Place pl = { SCR_W / 2, 500, SCR_H - 1, 1000, 1000, 1000 };
+		if (s->place >= 0 && s->place < nplace) pl = places[s->place];
+		nb.v[AP_XPOS] = pl.x - gx; nb.v[AP_YPOS] = pl.y - gy; nb.v[AP_XANCHOR] = pl.xa / 1000.f; nb.v[AP_YANCHOR] = pl.ya / 1000.f;
+		nb.rel[AP_XANCHOR] = nb.rel[AP_YANCHOR] = 1;
+		nb.v[AP_ZOOM] = (pl.zoom < 0 ? -pl.zoom : pl.zoom) / 1000.f; nb.v[AP_XZOOM] = pl.zoom < 0 ? -1 : 1; nb.v[AP_YZOOM] = 1; nb.v[AP_ALPHA] = pl.alpha / 1000.f;
+	}
+	if (!b) for (int k = 0; k < MAXSHOW; k++) if (!atl_base[k].valid) { b = &atl_base[k]; break; }
+	if (b) *b = nb;
+}
 static void run(void) {
 	for (int guard = 0; state == ST_RUN && guard < 20000; guard++) {
-		if (pc < 0 || pc >= ncode) { set_state(ST_END); return; }
+		if (pc < 0 || pc >= ncode) { if (sub_depth) { sub_done = 1; sub_rv = sub_rf = 0; return; } set_state(ST_END); return; }
 		int *c = &code[pc];
 		switch (c[0]) {
 		case OP_SAY: {
 			int na = c[3];
+			if (debug_flags & 2048) {      /* debug: the shown images (tag:layer:entry) at every say line */
+				char b[400]; int l = 0; b[0] = 0;
+				for (int i = 0; i < nshown && l < 360; i++) l += snprintf(b + l, sizeof b - l, " %s:%d:%d", str[tags[shown[i].tag].name], shown[i].layer, shown[i].attr[0]);
+				lr_printf("shown", "pc=%d%s", pc, b);
+			}
 			if (c[1] >= 0 && c[1] < nchar && chars[c[1]].image >= 0 && na) show_image(chars[c[1]].image, -1, 0, na, &c[4], 1);
 			if (voice_n && !skipping) stream_files(VN_VOICE, VN_PLAY, voice_files, voice_n, 0, 0, 0);
 			else if (vn_stream_playing(VN_VOICE)) vn_stream_request(VN_VOICE, VN_STOP, NULL, 0, 0, 0, 0);
@@ -1338,9 +1566,19 @@ static void run(void) {
 			}
 			interact_pc = pc; pc += 4 + na; interaction(); start_say(c[1], c[2]);
 			return; }
-		case OP_SHOW: show_image(c[1], c[2], c[3], c[4], &c[5], 0); pc += 5 + c[4]; break;
-		case OP_SCENE: { int k = 0; for (int i = 0; i < nshown; i++) if (shown[i].layer != c[1]) shown[k++] = shown[i]; nshown = k; pc += 2; break; }
-		case OP_HIDE: { int i = find_shown(shown, nshown, c[1], c[2]); if (i >= 0) { memmove(&shown[i], &shown[i + 1], (nshown - i - 1) * sizeof(Shown)); nshown--; } pc += 3; break; }
+		case OP_SHOW: {          /* layer word: layer (signed 16 bits) + (tag it goes behind + 1) << 16 */
+			int lay = (short)(c[3] & 0xFFFF), bt = ((c[3] - lay) >> 16) - 1;
+			atl_inherit(c[1], c[2], lay); show_image(c[1], c[2], lay, c[4], &c[5], 0);
+			if (bt >= 0) {                                   /* show x behind y: drawn just below y */
+				int i = find_shown(shown, nshown, c[1], lay), j = find_shown(shown, nshown, bt, lay);
+				if (i > j && j >= 0) { Shown t = shown[i]; memmove(&shown[j + 1], &shown[j], (i - j) * sizeof(Shown)); shown[j] = t; }
+			}
+			pc += 5 + c[4]; break; }
+		case OP_SCENE: { int k = 0; for (int i = 0; i < nshown; i++) if (shown[i].layer != c[1]) shown[k++] = shown[i]; nshown = k; pc += 2; scr_scene(c[1]);
+			for (int i = 0; i < MAXSHOW; i++) if (atl_base[i].layer == c[1]) atl_base[i].valid = 0;
+			break; }
+		case OP_HIDE: { AtlBase *b = atl_base_of(c[1], c[2]); if (b) b->valid = 0; }
+			{ int i = find_shown(shown, nshown, c[1], c[2]); if (i >= 0) { memmove(&shown[i], &shown[i + 1], (nshown - i - 1) * sizeof(Shown)); nshown--; } pc += 3; break; }
 		case OP_WITH: pc += 5;
 			if (c[1] == 3 && !skipping) { interaction(); pause_click = 0; pause_until = now_ms() + c[2]; interact_pc = pc - 5; set_state(ST_PAUSE); return; }
 			if (c[1] && c[1] != 3 && !skipping) { start_trans(c[1], c[2], c[3], c[4]); return; }
@@ -1360,7 +1598,10 @@ static void run(void) {
 			else if (c[1] == 2) vn_stream_request(VN_VOICE, VN_STOP, NULL, 0, 0, 0, 0);
 			else { int slot = c[1] == 1 ? 0 : c[1] == 3 ? 1 : 2; vn_clip_stop(slot); clip_queue[slot] = -1; }
 			pc += 3; break;
-		case OP_PAUSE: interact_pc = pc; pc += 2; interaction(); pause_click = c[1] < 0; pause_until = now_ms() + (c[1] < 0 ? 0 : c[1]); set_state(ST_PAUSE); return;
+		case OP_PAUSE: {
+			int ms = c[1];
+			if (ms <= -2) { int r = eval(-2 - ms); ms = expr_str == 4 ? (int)(vf(r, 4) * 1000) : r * 1000; if (ms < 0) ms = 0; }   /* seconds from an expression */
+			interact_pc = pc; pc += 2; interaction(); pause_click = ms < 0; pause_until = now_ms() + (ms < 0 ? 0 : ms); set_state(ST_PAUSE); return; }
 		case OP_MENU: interact_pc = pc; interaction(); build_menu(pc); set_state(ST_MENU); return;
 		case OP_MOVIE:                     /* MOVIE file loops stop_music: full-screen cutscene, Cross skips */
 			pc += 4;
@@ -1377,12 +1618,37 @@ static void run(void) {
 		case OP_SCREEN: if (scr_op(c)) return; pc += 4 + 2 * c[3]; break;
 		case OP_SET: if (c[1] < nvar) {
 			int v = eval(c[2]);
-			if (expr_str >= 2) { int own = var_own_list(c[1]); vl_copy(own, expr_id & (NVL - 1)); vars[c[1]] = own; }   /* lists: copied into the variable's own entry */
-			else vars[c[1]] = v;
+			if (script_fmt < 4 && (expr_str == 2 || expr_str == 3)) vars[c[1]] = h_copy(expr_id, expr_str);   /* format 3: lists are copied on assignment */
+			else vars[c[1]] = expr_id;
 			var_str[c[1]] = expr_str; if (is_pers && is_pers[c[1]]) pers_dirty = 1; } pc += 3; break;
 		case OP_NVLCLEAR: nvl_n = 0; pc += 1; break;
+		case OP_EVAL: eval(c[1]); pc += 2; break;                  /* a call statement: obj.method(...), f(...) */
+		case OP_SETL: eval(c[2]); if (fr_base + c[1] < FR_MAX) { fr_v[fr_base + c[1]] = expr_id; fr_f[fr_base + c[1]] = (unsigned char)expr_str; } pc += 3; break;
+		case OP_SCALL:
+			vm_call_req = 1; vm_call_es = es_depth + 1; vm_target = -1; vm_ret_pc = pc + 2; vm_call_pc = nvf ? vfr[0].call_pc : pc;
+			eval(c[1]); vm_call_req = 0;
+			if (vm_target >= 0) { pc = vm_target; vm_target = -1; } else pc += 2;
+			break;
+		case OP_FRCLR: vm_frames_clear(); pc += 1; break;
+		case OP_PRET:                /* end of a game function / method: back to call_sub() or the VM-level caller */
+			if (nvf && sub_depth == vfr[nvf - 1].sd) { nvf--; fr_top = fr_base; fr_base = vfr[nvf].base; pc = vfr[nvf].ret_pc; break; }
+			if (sub_depth) { if (c[1] >= 0) { eval(c[1]); sub_rv = expr_id; sub_rf = expr_str; } else { sub_rv = 0; sub_rf = 0; } sub_done = 1; return; }
+			pc += 2; break;
+		case OP_LOG: { char b[240]; int f, v = c[1] >= 0 ? eval_v(c[1], &f) : 0; v_repr(v, c[1] >= 0 ? f : 1, b, sizeof b, 0);
+			if (debug_flags & 4096) lr_printf("py", "%s (%u us, calls %u, gc %d/%u us)", b, now_us(), py_calls, hp_gcs, hp_gc_us); else lr_printf("py", "%s", b);
+			pc += 2; break; }
 		case OP_CAMERA: cam_prog = c[1]; cam_t0 = now_ms(); pc += 2; break;
 		case OP_INPUT: interact_pc = pc; interaction(); input_begin(c); set_state(ST_INPUT); return;
+		case OP_JUMPV: {             /* JUMPV expr call: label named by a string expression */
+			int r = eval(c[1]), t = expr_str == 1 ? label_by_name(str[r >= 0 && r < nstr ? r : nstr]) : -1;
+			if (t < 0) { lr_printf("warn", "jump to an unknown label (%s)", expr_str == 1 ? str[r >= 0 && r < nstr ? r : nstr] : "?"); pc += 3; break; }
+			if (c[2] && sp < 64) stack[sp++] = pc + 3;
+			pc = t; break; }
+		case OP_LEAVE: act_mode = 0; s_leave_call(); pc += 1; break;
+		case OP_AUTOSAVE: save_game(SLOTS - 1); pc += 1; break;      /* renpy.save(): the last slot */
+		case OP_ARET:                /* end of a screen action subroutine: back to the interaction it came from */
+			if (act_mode) { act_mode = 0; pc = act_pc; state = act_state; return; }
+			pc += 1; break;
 		default: pc++; break;
 		}
 	}
@@ -1443,77 +1709,370 @@ static void preload_tick(void) {
 }
 
 /* ------------------------------------------------------------------------------------------------ saves */
-#define SLOTS 6
-typedef struct { char magic[4]; unsigned script_bytes; int pc, sp, stack[64], nshown; Shown shown[MAXSHOW]; MusicReq music; int nvar; char where[48]; unsigned when; } SaveHdr;
+/* Format 4 (RVS4): everything by name, so a save survives a reconversion. The position is (label name, word offset
+ * in the label, the label's LFP1 fingerprint, the opcode there): same fingerprint and opcode -> resume exactly;
+ * label changed -> the player offers to continue from the start of that label with the saved variables; label gone
+ * -> explained. Variables by name (strings by content), shown images by tag / attribute names, places by value,
+ * ATL programs by content, music by file name. persistent.* stays in persistent.bin and is never loaded from a
+ * save. RVS3 saves (players before 2026-12-04) still load when the script is byte-identical. */
+#define SAVE_VERSION 5        /* 5: object table before the variables (pyobj.c); 4 still loads */
+typedef struct { char magic[4]; unsigned script_bytes; int pc, sp, stack[64], nshown; Shown shown[MAXSHOW]; MusicReq music; int nvar; char where[48]; unsigned when; } SaveHdr3;
+typedef struct { char magic[4]; unsigned version, when, script_bytes, fp; int off, op; char where[96]; } SaveHdr;
+enum { SV_EMPTY, SV_OK, SV_OLDER, SV_GONE, SV_OLDFMT, SV_BAD };
 static char save_dir[300];       /* <game>/saves: saves and preferences */
 static void save_path(int slot, char *out, int n) { snprintf(out, n, "%s/save%d.bin", save_dir, slot); }
-static const char *where_label(int at) {
+static int label_at(int at) {
 	int best = -1;
 	for (int i = 0; i < nlabel; i++) if (label_pc[i] <= at && (best < 0 || label_pc[i] > label_pc[best])) best = i;
-	return best >= 0 ? str[label_name[best]] : "?";
+	return best;
+}
+static int label_idx(const char *nm) { for (int i = 0; i < nlabel; i++) if (!strcmp(str[label_name[i]], nm)) return i; return -1; }
+static unsigned whash(const int *w, int n) { unsigned h = 2166136261u; for (int i = 0; i < n; i++) h = (h ^ (unsigned)w[i]) * 16777619u; return h; }
+/* a saved position -> pc in this build (SV_OK exact, SV_OLDER the label's start, SV_GONE) */
+static int pos_resolve(const char *nm, int off, unsigned fp, int op, unsigned sbytes, int *out) {
+	int li = label_idx(nm);
+	if (li < 0) return SV_GONE;
+	int at = label_pc[li] + off;
+	int same = label_fp ? (fp && label_fp[li] == fp) : (!fp && sbytes == script_bytes);     /* no LFP1: same script only */
+	if (same && at >= 0 && at < ncode && code[at] == op) { *out = at; return SV_OK; }
+	*out = label_pc[li]; return SV_OLDER;
+}
+typedef struct { unsigned char *b; int n, cap, err; } Buf;
+static void bput(Buf *o, const void *p, int n) {
+	if (o->n + n > o->cap) { int c = o->cap ? o->cap * 2 : 8192; while (c < o->n + n) c *= 2; unsigned char *nb = realloc(o->b, c); if (!nb) { o->err = 1; return; } o->b = nb; o->cap = c; }
+	memcpy(o->b + o->n, p, n); o->n += n;
+}
+static void bput_i(Buf *o, int v) { bput(o, &v, 4); }
+static void bput_c(Buf *o, int v) { unsigned char c = (unsigned char)v; bput(o, &c, 1); }
+static void bput_s(Buf *o, const char *s) { size_t l = strlen(s); unsigned short l16 = l > 65535 ? 65535 : (unsigned short)l; bput(o, &l16, 2); bput(o, s, l16); }
+static void put_pos(Buf *o, int at) {
+	int li = label_at(at);
+	bput_s(o, li >= 0 ? str[label_name[li]] : ""); bput_i(o, li >= 0 ? at - label_pc[li] : at);
+	bput_i(o, li >= 0 && label_fp ? (int)label_fp[li] : 0); bput_i(o, at >= 0 && at < ncode ? code[at] : -1);
+}
+static int dyn_index(int sid) { for (int k = 0; k < ndyn; k++) if (dyn_sid[k] == sid) return k; return -1; }
+/* object graph of a save / persistent.bin (v5): every list, dict and instance reachable from the roots once, by table
+ * index, so shared references and cycles survive; instances by class name + attributes by name */
+static int *gx_idx, *gx_list, gx_n;
+static void gx_add(int v, int f) { if (h_ok(v, f) && !gx_idx[v]) { gx_list[gx_n++] = v; gx_idx[v] = gx_n; } }
+static int gx_begin(void) { gx_n = 0; gx_idx = calloc(nhp + 1, 4); gx_list = malloc((nhp + 1) * 4); return gx_idx && gx_list; }
+static void gx_end(void) { free(gx_idx); free(gx_list); gx_idx = gx_list = NULL; }
+/* one value: type byte (0 int, 1 string, 4 float bits, 5 typed text slot, 6 object = table index, 7 class by name) + payload */
+static void put_val(Buf *o, int v, int t) {
+	if (t == 1) {
+		int k = dyn_index(v);
+		if (k >= 0) { bput_c(o, 5); bput_i(o, k); }
+		else { bput_c(o, 1); bput_s(o, str[v >= 0 && v < nstr ? v : nstr]); }
+	} else if (IS_HEAP(t)) { bput_c(o, 6); bput_i(o, gx_idx && h_ok(v, t) ? gx_idx[v] - 1 : -1); }
+	else if (t == VT_CLS) { bput_c(o, 7); bput_s(o, v >= 0 && v < ncls ? str[clss[v].name] : ""); }
+	else { bput_c(o, t); bput_i(o, v); }
+}
+static void put_graph(Buf *o) {          /* after gx_add() of the roots */
+	for (int i = 0; i < gx_n; i++) { HObj *l = H(gx_list[i]); for (int k = 0; k < l->cnt; k++) gx_add(l->v[k], l->f[k]); }
+	bput_i(o, gx_n);
+	for (int i = 0; i < gx_n; i++) {        /* kinds first (a reference's type is its object's kind) */
+		HObj *l = H(gx_list[i]);
+		bput_c(o, l->kind); bput_s(o, l->kind == 5 && l->cls >= 0 && l->cls < ncls ? str[clss[l->cls].name] : "");
+	}
+	for (int i = 0; i < gx_n; i++) {
+		bput_i(o, H(gx_list[i])->cnt);
+		for (int k = 0; k < H(gx_list[i])->cnt; k++) put_val(o, H(gx_list[i])->v[k], H(gx_list[i])->f[k]);
+	}
 }
 static int save_game(int slot) {
+	Buf o = { 0 };
 	SaveHdr h; memset(&h, 0, sizeof h);
-	memcpy(h.magic, "RVS3", 4); h.script_bytes = script_bytes; h.pc = interact_pc; h.sp = sp; memcpy(h.stack, stack, sizeof stack);
-	h.nshown = nprev; memcpy(h.shown, prev, sizeof prev); h.music = pend_music.valid ? pend_music : cur_music; h.nvar = nvar;
-	snprintf(h.where, sizeof h.where, "%s", where_label(interact_pc));
+	memcpy(h.magic, "RVS4", 4); h.version = SAVE_VERSION; h.script_bytes = script_bytes;
+	int at_pc = nvf ? vfr[0].call_pc : interact_pc;     /* inside a VM-level call: its statement (run again on load) */
+	int li = label_at(at_pc);
+	snprintf(h.where, sizeof h.where, "%s", li >= 0 ? str[label_name[li]] : "?");
+	h.off = li >= 0 ? at_pc - label_pc[li] : at_pc; h.fp = li >= 0 && label_fp ? label_fp[li] : 0;
+	h.op = at_pc >= 0 && at_pc < ncode ? code[at_pc] : -1;
 	{ ScePspDateTime pt; sceRtcGetCurrentClockLocalTime(&pt); h.when = (unsigned)(pt.month * 1000000 + pt.day * 10000 + pt.hour * 100 + pt.minute); }
-	char p[320]; save_path(slot, p, sizeof p);
-	SceUID f = sceIoOpen(p, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-	if (f < 0) return -1;
-	sceIoWrite(f, &h, sizeof h); sceIoWrite(f, vars, nvar * 4); sceIoWrite(f, var_str, nvar);
-	for (int i = 0; i < nvar; i++) if (var_str[i] >= 2) { VList *l = &vl[vars[i] & (NVL - 1)]; sceIoWrite(f, &i, 4); sceIoWrite(f, &l->n, 4); sceIoWrite(f, l->v, l->n * 4); sceIoWrite(f, l->f, l->n); }   /* list contents */
-	if (ndyn) {       /* typed text (renpy.input slots): -2, count, then (sid, len, bytes) */
-		int m = -2; sceIoWrite(f, &m, 4); sceIoWrite(f, &ndyn, 4);
-		for (int i = 0; i < ndyn; i++) { unsigned short l = strlen(str[dyn_sid[i]]); sceIoWrite(f, &dyn_sid[i], 4); sceIoWrite(f, &l, 2); sceIoWrite(f, str[dyn_sid[i]], l); }
+	bput(&o, &h, sizeof h);
+	bput_i(&o, sp);
+	for (int i = 0; i < sp; i++) {             /* call stack: return points, plus which `call` of which label it follows */
+		int at = stack[i], li = label_at(at), callee = -1, k = 0;
+		put_pos(&o, at);
+		if (at >= 2 && at <= ncode && code[at - 2] == OP_CALL) {
+			for (int j = 0; j < nlabel; j++) if (label_pc[j] == code[at - 1]) { callee = j; break; }
+			if (li >= 0) for (int q = label_pc[li]; q < at - 2; q++) if (code[q] == OP_CALL && code[q + 1] == code[at - 1]) k++;
+		}
+		bput_s(&o, callee >= 0 ? str[label_name[callee]] : ""); bput_i(&o, k);
 	}
-	sceIoClose(f);
-	lr_printf("save", "slot=%d pc=%d at=%s", slot, interact_pc, h.where);
-	return 0;
+	bput_i(&o, nprev);
+	for (int i = 0; i < nprev; i++) {
+		const Shown *s = &prev[i]; const Tag *t = &tags[s->tag];
+		bput_s(&o, str[t->name]); bput_i(&o, s->layer);
+		if (s->place >= 0 && s->place < nplace) { bput_c(&o, 1); bput(&o, &places[s->place], sizeof(Place)); }
+		else if (s->place < -1 && -2 - s->place < natl) {
+			int prog = -2 - s->place, pl = natl - prog < 16 ? natl - prog : 16;
+			bput_c(&o, 2); bput_i(&o, prog); bput_i(&o, (int)whash(atl_words, natl)); bput_i(&o, pl); bput_i(&o, (int)whash(&atl_words[prog], pl));
+		} else bput_c(&o, 0);
+		if (t->layered) {
+			bput_i(&o, s->nattr);
+			for (int k = 0; k < s->nattr; k++) bput_s(&o, s->attr[k] >= 0 && s->attr[k] < nstr ? str[s->attr[k]] : "");
+		} else {
+			int j = s->attr[0];
+			bput_i(&o, -1); bput_c(&o, j >= 0 && j < t->n); bput_s(&o, j >= 0 && j < t->n && t->e[j].attr >= 0 ? str[t->e[j].attr] : "");
+		}
+	}
+	const MusicReq *m = pend_music.valid ? &pend_music : &cur_music;
+	bput_i(&o, m->valid); bput_i(&o, m->kind); bput_i(&o, m->n);
+	for (int k = 0; k < m->n && k < 16; k++) bput_s(&o, m->files[k] >= 0 && m->files[k] < nfile ? str[files[m->files[k]].path] : "");
+	bput_i(&o, m->fi); bput_i(&o, m->fo); bput_i(&o, m->loop);
+	int nv = 0; for (int i = 0; i < nvar; i++) if (!(is_pers && is_pers[i])) nv++;
+	if (!gx_begin()) o.err = 1;
+	else { for (int i = 0; i < nvar; i++) if (!(is_pers && is_pers[i])) gx_add(vars[i], var_str[i]); put_graph(&o); }
+	bput_i(&o, nv);
+	for (int i = 0; i < nvar; i++) {
+		if (is_pers && is_pers[i]) continue;              /* persistent.* lives in persistent.bin */
+		bput_s(&o, str[var_name[i]]);
+		put_val(&o, vars[i], var_str[i]);
+	}
+	gx_end();
+	bput_i(&o, ndyn); for (int k = 0; k < ndyn; k++) bput_s(&o, str[dyn_sid[k]]);     /* typed text (renpy.input) */
+	char p[320], pt[320]; save_path(slot, p, sizeof p); snprintf(pt, sizeof pt, "%s.tmp", p);
+	int ok = !o.err;
+	if (ok) {
+		SceUID f = sceIoOpen(pt, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+		ok = f >= 0 && sceIoWrite(f, o.b, o.n) == o.n;
+		if (f >= 0) sceIoClose(f);
+		if (ok) { sceIoRemove(p); sceIoRename(pt, p); }           /* a power loss never leaves a half-written save */
+	}
+	free(o.b);
+	lr_printf("save", "slot=%d v%d pc=%d at=%s+%d fp=%08x bytes=%d ok=%d", slot, SAVE_VERSION, interact_pc, h.where, h.off, h.fp, o.n, ok);
+	return ok ? 0 : -1;
 }
-/* header only (vars = NULL) or full */
-static int read_save(int slot, SaveHdr *h, int *v, unsigned char *vs) {
+/* slot header -> status (and the header for the slot list) */
+static int slot_status(int slot, SaveHdr *h) {
 	char p[320]; save_path(slot, p, sizeof p);
+	memset(h, 0, sizeof *h);
 	SceUID f = sceIoOpen(p, PSP_O_RDONLY, 0);
-	if (f < 0) return -1;
-	int r = sceIoRead(f, h, sizeof *h);
-	if (r != sizeof *h || memcmp(h->magic, "RVS3", 4) || h->script_bytes != script_bytes || h->nvar != nvar) { sceIoClose(f); return -1; }
-	if (v) {
-		sceIoRead(f, v, nvar * 4); sceIoRead(f, vs, nvar);
-		int vi, cnt;
-		while (sceIoRead(f, &vi, 4) == 4 && sceIoRead(f, &cnt, 4) == 4 && vi >= 0 && vi < nvar && cnt >= 0 && cnt < 100000) {
-			int id = var_own_list(vi); vl[id].n = 0;
-			for (int k = 0; k < cnt; k++) { int x; sceIoRead(f, &x, 4); vl_push(id, x, 0); }
-			for (int k = 0; k < cnt; k++) { unsigned char fl = 0; sceIoRead(f, &fl, 1); if (k < vl[id].n) vl[id].f[k] = fl; }
-			v[vi] = id;
-		}
-		if (vi == -2 && cnt > 0 && cnt <= NDYN) for (int i = 0; i < cnt; i++) {
-			int sid; unsigned short l; char t[64];
-			if (sceIoRead(f, &sid, 4) != 4 || sceIoRead(f, &l, 2) != 2 || l > 63 || sceIoRead(f, t, l) != l) break;
-			t[l] = 0; for (int k = 0; k < ndyn; k++) if (dyn_sid[k] == sid) memcpy(str[sid], t, l + 1);
-		}
+	if (f < 0) return SV_EMPTY;
+	union { SaveHdr h4; SaveHdr3 h3; } u; memset(&u, 0, sizeof u);
+	int r = sceIoRead(f, &u, sizeof u); sceIoClose(f);
+	if (r >= (int)sizeof(SaveHdr) && !memcmp(u.h4.magic, "RVS4", 4)) {
+		*h = u.h4; h->where[sizeof h->where - 1] = 0;
+		if (h->version != SAVE_VERSION) return SV_BAD;
+		int at; return pos_resolve(h->where, h->off, h->fp, h->op, h->script_bytes, &at);
 	}
-	sceIoClose(f);
-	return 0;
+	if (r == (int)sizeof(SaveHdr3) && !memcmp(u.h3.magic, "RVS3", 4)) {
+		memcpy(h->magic, "RVS3", 4); h->when = u.h3.when; memcpy(h->where, u.h3.where, sizeof u.h3.where); h->where[47] = 0;
+		return u.h3.script_bytes == script_bytes && u.h3.nvar == nvar ? SV_OK : SV_OLDFMT;
+	}
+	return SV_BAD;
 }
-static int load_game(int slot) {
-	SaveHdr h;
+/* RVS3 (same script only): the old index-based layout */
+static int load_game3(const unsigned char *b, int len, SaveHdr3 *h) {
+	if (len < (int)sizeof *h) return -1;
+	memcpy(h, b, sizeof *h);
+	const unsigned char *q = b + sizeof *h, *e = b + len;
+	if (q + nvar * 5 > e) return -1;
 	int *pv = malloc(nvar * 4 + 4); unsigned char *ps = malloc(nvar + 1);
 	if (pv && ps) { memcpy(pv, vars, nvar * 4); memcpy(ps, var_str, nvar); }
-	if (read_save(slot, &h, vars, var_str) < 0) { free(pv); free(ps); return -1; }
+	memcpy(vars, q, nvar * 4); q += nvar * 4; memcpy(var_str, q, nvar); q += nvar;
+	for (int i = 0; i < nvar; i++) if (var_str[i] > 4) var_str[i] = 0;
+	for (int i = 0; i < nvar; i++) if (var_str[i] == 2 || var_str[i] == 3) vars[i] = h_new(var_str[i], -1, 0);    /* pool ids: filled below */
+	int vi = 0, cnt = 0;
+	while (q + 8 <= e) {
+		memcpy(&vi, q, 4); memcpy(&cnt, q + 4, 4); q += 8;
+		if (vi < 0 || vi >= nvar || cnt < 0 || q + cnt * 5 > e) break;
+		int id = h_new(var_str[vi] == 3 ? 3 : 2, -1, cnt);
+		for (int k = 0; k < cnt; k++) { int x; memcpy(&x, q + 4 * k, 4); h_push(id, x, q[4 * cnt + k]); }
+		q += cnt * 5; vars[vi] = id;
+	}
+	if (vi == -2 && cnt > 0 && cnt <= NDYN) for (int i = 0; i < cnt; i++) {
+		int sid; unsigned short l;
+		if (q + 6 > e) break;
+		memcpy(&sid, q, 4); memcpy(&l, q + 4, 2); q += 6;
+		if (l > 63 || q + l > e) break;
+		for (int k = 0; k < ndyn; k++) if (dyn_sid[k] == sid) { memcpy(str[sid], q, l); str[sid][l] = 0; }
+		q += l;
+	}
 	if (pv && ps && is_pers) for (int i = 0; i < nvar; i++) if (is_pers[i]) { vars[i] = pv[i]; var_str[i] = ps[i]; }   /* persistent stays */
 	free(pv); free(ps);
+	return 0;
+}
+typedef struct { const unsigned char *p, *e; int bad; } Rd;
+static int rd_i(Rd *r) { int v = 0; if (r->p + 4 > r->e) { r->bad = 1; return 0; } memcpy(&v, r->p, 4); r->p += 4; return v; }
+static int rd_c(Rd *r) { if (r->p + 1 > r->e) { r->bad = 1; return 0; } return *r->p++; }
+static const char *rd_s(Rd *r) {          /* into one of two rotating buffers */
+	static char buf[2][2048]; static int w; char *o = buf[w ^= 1];
+	unsigned short l = 0; if (r->p + 2 > r->e) { r->bad = 1; o[0] = 0; return o; }
+	memcpy(&l, r->p, 2); r->p += 2;
+	if (r->p + l > r->e) { r->bad = 1; o[0] = 0; return o; }
+	int n = l < 2047 ? l : 2047; memcpy(o, r->p, n); o[n] = 0; r->p += l;
+	return o;
+}
+/* string content -> id (a temporary hash table over the string table) */
+static int *sx_tab; static unsigned sx_mask;
+static unsigned hstr(const char *s) { unsigned h = 2166136261u; while (*s) h = (h ^ (unsigned char)*s++) * 16777619u; return h; }
+static void sx_build(void) {
+	unsigned sz = 64; while (sz < (unsigned)nstr * 2) sz <<= 1;
+	sx_tab = malloc(sz * 4); if (!sx_tab) return;
+	memset(sx_tab, 0xff, sz * 4); sx_mask = sz - 1;
+	for (int i = 0; i < nstr; i++) {
+		if (dyn_index(i) >= 0) continue;
+		unsigned h = hstr(str[i]) & sx_mask;
+		while (sx_tab[h] >= 0 && strcmp(str[sx_tab[h]], str[i])) h = (h + 1) & sx_mask;
+		if (sx_tab[h] < 0) sx_tab[h] = i;
+	}
+}
+static int sx_find(const char *s) {
+	if (!sx_tab) { for (int i = 0; i < nstr; i++) if (!strcmp(str[i], s) && dyn_index(i) < 0) return i; return -1; }
+	unsigned h = hstr(s) & sx_mask;
+	while (sx_tab[h] >= 0) { if (!strcmp(str[sx_tab[h]], s)) return sx_tab[h]; h = (h + 1) & sx_mask; }
+	return -1;
+}
+/* a saved value -> (v, type) in this build; 0 when a string no longer exists */
+static int rd_val(Rd *r, int *v, int *t) {
+	int ty = rd_c(r);
+	if (ty == 1) { const char *tx = rd_s(r); int sid = sx_find(tx); if (sid < 0) sid = rs_new(tx, -1); *v = sid; *t = 1; return 1; }   /* run-time strings come back as new ones */
+	if (ty == 5) { int k = rd_i(r); if (k < 0 || k >= ndyn) return 0; *v = dyn_sid[k]; *t = 1; return 1; }
+	if (ty == 6) { int k = rd_i(r); if (k < 0 || k >= gx_n || !gx_list) { *v = 0; *t = 0; return 1; } *v = gx_list[k]; *t = H(*v)->kind == 6 ? 0 : H(*v)->kind; return 1; }
+	if (ty == 7) { const char *nm = rd_s(r); for (int c = 0; c < ncls; c++) if (!strcmp(str[clss[c].name], nm)) { *v = c; *t = VT_CLS; return 1; } return 0; }
+	*v = rd_i(r); *t = ty; return 1;
+}
+static int gc_lock;
+/* the object table (put_graph): objects are made first, then filled, so references in any order resolve */
+static int rd_graph(Rd *r, int *miss) {
+	int n = rd_i(r);
+	if (r->bad || n < 0 || n > 200000) return -1;
+	gx_n = 0; gx_list = malloc((n + 1) * 4); if (!gx_list) return -1;
+	for (int i = 0; i < n; i++) gx_list[i] = h_new(2, -1, 0);
+	gx_n = n;
+	for (int i = 0; i < n && !r->bad; i++) {
+		int h = gx_list[i], kind = rd_c(r), c = -1; const char *cn = rd_s(r);
+		if (kind == 5) { for (int k = 0; k < ncls; k++) if (!strcmp(str[clss[k].name], cn)) { c = k; break; } if (c < 0 && cn[0]) (*miss)++; }
+		if (h) { hp[h].kind = (unsigned char)(kind == 3 || kind == 5 ? kind : 2); hp[h].cls = (short)c; }
+	}
+	for (int i = 0; i < n && !r->bad; i++) {
+		int h = gx_list[i], kind = H(h)->kind;
+		int cnt = rd_i(r), pair = kind == 3 || kind == 5;
+		for (int k = 0; k < cnt && !r->bad; k++) {
+			int v, t, ok = rd_val(r, &v, &t);
+			if (pair) { int v2, t2, ok2 = ++k < cnt ? rd_val(r, &v2, &t2) : 0; if (ok && ok2) { h_push(h, v, t); h_push(h, v2, t2); } else (*miss)++; }
+			else if (ok) h_push(h, v, t); else (*miss)++;
+		}
+	}
+	return 0;
+}
+static int place_of(const Place *pl) {
+	for (int i = 0; i < nplace; i++) if (!memcmp(&places[i], pl, sizeof *pl)) return i;
+	Place *np = realloc(places, (nplace + 1) * sizeof(Place) + 1);     /* a placement this build no longer has */
+	if (!np) return -1;
+	places = np; places[nplace] = *pl; return nplace++;
+}
+/* older = 1: the player agreed to continue from the start of the changed scene */
+static int load_game(int slot, int older) {
+	char p[320]; int len; save_path(slot, p, sizeof p);
+	unsigned char *b = slurp(p, &len);
+	if (!b) return SV_EMPTY;
 	unsigned t0 = now_us();
-	pc = h.pc; sp = h.sp; memcpy(stack, h.stack, sizeof stack); nshown = h.nshown; memcpy(shown, h.shown, sizeof shown);
+	int st = SV_BAD, newpc = 0, nsp = 0, nstack[64], nsh = 0, miss = 0; Shown nshw[MAXSHOW]; MusicReq mus; memset(&mus, 0, sizeof mus);
+	char where[96] = "?";
+	if (len >= (int)sizeof(SaveHdr3) && !memcmp(b, "RVS3", 4)) {
+		SaveHdr3 h3; memcpy(&h3, b, sizeof h3);
+		if (h3.script_bytes != script_bytes || h3.nvar != nvar) { free(b); return SV_OLDFMT; }
+		if (load_game3(b, len, &h3) < 0) { free(b); return SV_BAD; }
+		st = SV_OK; newpc = h3.pc; nsp = h3.sp < 0 || h3.sp > 64 ? 0 : h3.sp; memcpy(nstack, h3.stack, sizeof nstack);
+		nsh = h3.nshown < 0 || h3.nshown > MAXSHOW ? 0 : h3.nshown; memcpy(nshw, h3.shown, sizeof nshw); mus = h3.music;
+		memcpy(where, h3.where, 48); where[47] = 0;
+	} else if (len >= (int)sizeof(SaveHdr) && !memcmp(b, "RVS4", 4)) {
+		SaveHdr h; memcpy(&h, b, sizeof h); h.where[sizeof h.where - 1] = 0; snprintf(where, sizeof where, "%s", h.where);
+		if (h.version != SAVE_VERSION && h.version != 4) { free(b); return SV_BAD; }
+		st = pos_resolve(h.where, h.off, h.fp, h.op, h.script_bytes, &newpc);
+		if (st == SV_GONE || (st == SV_OLDER && !older)) { free(b); return st; }
+		Rd r = { b + sizeof h, b + len, 0 };
+		int n = rd_i(&r);
+		for (int i = 0; i < n && !r.bad; i++) {
+			char nm[96]; snprintf(nm, sizeof nm, "%s", rd_s(&r)); int off = rd_i(&r); unsigned fp = rd_i(&r); int op = rd_i(&r), at;
+			int fs = pos_resolve(nm, off, fp, op, h.script_bytes, &at);
+			const char *cn = rd_s(&r); int k = rd_i(&r);
+			if (fs == SV_GONE) { miss++; continue; }            /* a caller that no longer exists: its frame is dropped */
+			if (fs == SV_OLDER) {                              /* changed caller: after the k-th `call <callee>` in it, else its start */
+				int li = label_idx(nm), ci = cn[0] ? label_idx(cn) : -1, end = ncode, found = -1;
+				for (int j = 0; j < nlabel; j++) if (label_pc[j] > label_pc[li] && label_pc[j] < end) end = label_pc[j];
+				if (ci >= 0) for (int q = label_pc[li], c = 0; q + 1 < end; q++) if (code[q] == OP_CALL && code[q + 1] == label_pc[ci] && c++ == k) { found = q + 2; break; }
+				if (found >= 0) at = found; else miss++;
+			}
+			if (nsp < 64) nstack[nsp++] = at;
+		}
+		sx_build();
+		n = rd_i(&r);
+		for (int i = 0; i < n && !r.bad; i++) {
+			const char *tn = rd_s(&r); int tid = -1;
+			for (int k = 0; k < ntag; k++) if (!strcmp(str[tags[k].name], tn)) { tid = k; break; }
+			Shown s; memset(&s, 0, sizeof s); s.tag = tid; s.layer = rd_i(&r); s.place = -1;
+			int pk = rd_c(&r);
+			if (pk == 1) { Place pl; if (r.p + sizeof pl <= r.e) { memcpy(&pl, r.p, sizeof pl); r.p += sizeof pl; s.place = place_of(&pl); } else r.bad = 1; }
+			else if (pk == 2) {
+				int prog = rd_i(&r); unsigned all = rd_i(&r); int pl = rd_i(&r); unsigned ph = rd_i(&r), fnd = -1;
+				if (all == whash(atl_words, natl) && prog >= 0 && prog < natl) fnd = prog;
+				else if (pl > 0) for (int q = 0; q + pl <= natl; q++) if (whash(&atl_words[q], pl) == ph) { fnd = q; break; }
+				if ((int)fnd >= 0) s.place = -2 - (int)fnd; else miss++;
+			}
+			int na = rd_i(&r);
+			if (na == -1) {                                   /* a plain image: its variant by name */
+				int has = rd_c(&r); const char *key = rd_s(&r);
+				s.nattr = 1; s.attr[0] = -1;
+				if (tid >= 0 && has) { s.attr[0] = 0; for (int j = 0; j < tags[tid].n; j++) if (tags[tid].e[j].attr >= 0 && !strcmp(str[tags[tid].e[j].attr], key)) { s.attr[0] = j; break; } }
+			} else for (int k = 0; k < na && !r.bad; k++) {
+				const char *an = rd_s(&r); int sid = an[0] ? sx_find(an) : -1;
+				if (an[0] && sid < 0) { miss++; continue; }
+				if (s.nattr < MAXATTR) s.attr[s.nattr++] = sid;
+			}
+			if (tid < 0) { miss++; continue; }
+			if (nsh < MAXSHOW) nshw[nsh++] = s;
+		}
+		mus.valid = rd_i(&r); mus.kind = rd_i(&r); n = rd_i(&r); mus.n = 0;
+		for (int k = 0; k < n && !r.bad; k++) {
+			int sid = sx_find(rd_s(&r)), fi = -1;
+			if (sid >= 0) for (int q = 0; q < nfile; q++) if (files[q].path == sid && files[q].kind >= 2 && files[q].kind <= 4) { fi = q; break; }
+			if (fi >= 0 && mus.n < 16) mus.files[mus.n++] = fi; else miss++;
+		}
+		mus.fi = rd_i(&r); mus.fo = rd_i(&r); mus.loop = rd_i(&r); if (!mus.n) mus.valid = 0;
+		/* variables: this build's defaults first, then the saved ones by name (persistent.* untouched) */
+		for (int i = 0; i < nvar; i++) if (!(is_pers && is_pers[i])) { vars[i] = var_init[i]; var_str[i] = var_str_init[i]; if (var_str_init[i] >= 2) var_list_reset(i); }
+		py_run_init();                      /* object defaults (variables the save does not have keep them) */
+		gc_lock++;
+		if (h.version >= 5 && rd_graph(&r, &miss) < 0) r.bad = 1;
+		int *vby = calloc(nstr + 1, 4);
+		if (vby) { for (int i = 0; i < nstr; i++) vby[i] = -1; for (int i = 0; i < nvar; i++) if (var_name[i] >= 0 && var_name[i] < nstr) vby[var_name[i]] = i; }
+		n = rd_i(&r);
+		for (int i = 0; i < n && !r.bad; i++) {
+			int sid = sx_find(rd_s(&r)), vi = -1;
+			if (sid >= 0) { if (vby) vi = vby[sid]; else for (int k = 0; k < nvar; k++) if (var_name[k] == sid) { vi = k; break; } }
+			if (vi >= 0 && is_pers && is_pers[vi]) vi = -1;
+			const unsigned char *at = r.p; int ty = rd_c(&r);
+			if (ty == 2 || ty == 3) {                       /* v4: lists inline */
+				int cnt = rd_i(&r), id = vi >= 0 ? h_new(ty, -1, cnt) : 0;
+				for (int k = 0; k < cnt && !r.bad; k++) { int v, t; if (rd_val(&r, &v, &t)) { if (t == 2 || t == 3) { t = 0; v = 0; } if (id) h_push(id, v, t); } else miss++; }
+				if (vi >= 0) { vars[vi] = id; var_str[vi] = ty; }
+			} else {
+				r.p = at; int v, t;
+				if (rd_val(&r, &v, &t)) { if (vi >= 0) { vars[vi] = v; var_str[vi] = t; } }
+				else if (vi >= 0) miss++;            /* a string this build no longer has: the default stays */
+			}
+		}
+		free(vby); free(gx_list); gx_list = NULL; gx_n = 0; gc_lock--;
+		n = rd_i(&r);
+		for (int k = 0; k < n && !r.bad; k++) { const char *t = rd_s(&r); if (k < ndyn) { snprintf(str[dyn_sid[k]], 64, "%s", t); } }
+		free(sx_tab); sx_tab = NULL;
+		if (r.bad) lr_printf("warn", "save %d: truncated", slot);
+	} else { free(b); return SV_BAD; }
+	free(b);
+	vm_frames_clear(); in_focus = in_focus_f = 0; pc = newpc; sp = nsp; memcpy(stack, nstack, sizeof stack); nshown = nsh; memcpy(shown, nshw, sizeof shown); memset(atl_base, 0, sizeof atl_base);
 	for (int i = 0; i < nshown && i < MAXSHOW; i++) shown[i].t0 = now_ms();     /* animations restart */
-	nprev = 0; pend_music.valid = 0; voice_n = 0; box_hidden = 0; cut_file = -1; nvl_n = 0; scr_reset();
+	nprev = 0; pend_music.valid = 0; voice_n = 0; box_hidden = 0; cut_file = -1; nvl_n = 0; scr_reset(); say_char = say_text = -1;
 	vn_stream_request(VN_VOICE, VN_STOP, NULL, 0, 0, 0, 0);
-	if (h.music.valid && h.music.kind != VN_STOP) { h.music.kind = VN_PLAY; h.music.fi = 300; h.music.fo = 300; music_do(&h.music); }
+	if (mus.valid && mus.kind != VN_STOP && mus.n) { mus.kind = VN_PLAY; mus.fi = 300; mus.fo = 300; music_do(&mus); }
 	else music_request(VN_STOP, NULL, 0, 0, 300, 0);
 	set_state(ST_RUN);
 	run();
-	lr_printf("load", "slot=%d pc=%d at=%s restore_us=%u", slot, pc, h.where, now_us() - t0);
-	return 0;
+	lr_printf("load", "slot=%d status=%d pc=%d at=%s misses=%d restore_us=%u", slot, st, pc, where, miss, now_us() - t0);
+	return SV_OK;
 }
 
 /* ------------------------------------------------------------------------------------------------ built-in screens */
@@ -1548,18 +2107,37 @@ static void open_sys(void) {
 	list_add("Main menu", 3); list_add("Quit", 4);
 	set_state(ST_SYS);
 }
+static int slot_ask;          /* Load: the slot whose question is showing (older version / can't load) */
 static void open_slots(int saving, int back) {
-	slots_saving = saving; back_state = back;
+	slots_saving = saving; back_state = back; slot_ask = 0;
 	list_reset(24);
 	for (int i = 1; i <= SLOTS; i++) {
-		SaveHdr h; char t[96];
-		if (read_save(i, &h, NULL, NULL) == 0) {
+		SaveHdr h; char t[160];
+		int st = slot_status(i, &h);
+		if (st == SV_EMPTY) snprintf(t, sizeof t, "%d. empty", i);
+		else if (st == SV_BAD) snprintf(t, sizeof t, "%d. unreadable save", i);
+		else {
 			unsigned w = h.when;   /* MMDDhhmm local time (sceRtc) */
-			snprintf(t, sizeof t, "%d. %s  %02u-%02u %02u:%02u", i, h.where, w / 1000000, w / 10000 % 100, w / 100 % 100, w % 100);
-		} else snprintf(t, sizeof t, "%d. empty", i);
+			snprintf(t, sizeof t, "%d. %s  %02u-%02u %02u:%02u%s", i, h.where, w / 1000000, w / 10000 % 100, w / 100 % 100, w % 100,
+			         st == SV_OK ? "" : st == SV_OLDFMT ? "  (old save)" : "  (older version)");
+		}
 		list_add(t, i);
 	}
 	list_add("Back", 0);
+	set_state(ST_SLOTS);
+}
+/* a save that can't resume exactly: the question (or the reason) as rows, then the choices */
+static void slot_question(int slot, int st) {
+	list_reset(40); slot_ask = slot;
+	if (st == SV_OLDER) {          /* the slot list already names the scene */
+		list_add("This save is from an older", -1); list_add("version of the game. Continue", -1); list_add("from the start of this scene?", -1);
+		list_add("Continue", 1); list_add("Back", 0); list.sel = 3;
+	} else {
+		if (st == SV_GONE) { list_add("This save is from an older", -1); list_add("version of the game, and its", -1); list_add("scene is no longer in the game.", -1); }
+		else if (st == SV_OLDFMT) { list_add("This save was made by an older", -1); list_add("player for another build of", -1); list_add("the game; it can't be loaded.", -1); }
+		else list_add("This save file can't be read.", -1);
+		list_add("Back", 0); list.sel = list.n - 1;
+	}
 	set_state(ST_SLOTS);
 }
 static void prefs_fill(void) {
@@ -1644,7 +2222,10 @@ static SayCol say_col(int c, int by) {
 	if (r) {
 		if (r->align >= 0) k.align = r->align;
 		if (r->color) k.color = r->color | 0xFF000000;
-		if (r->y != -99999) { k.y = by + r->y; if (k.y < gy + 2) k.y = gy + 2; }
+		if (r->y != -99999) {          /* placed from the say WINDOW style's geometry, not the box drawn now (its height varies) */
+			int wtop = skin.layout ? gy + (gh - skin.tb_h) * skin.tb_ya / 1000 : by;
+			k.y = wtop + r->y; if (k.y < gy + 2) k.y = gy + 2;
+		}
 		if (r->x != -99999) { k.x = gx + r->x; if (r->w > 0) k.w = r->w; if (k.x + k.w > gx + gw - 4) k.x = gx + gw - 4 - k.w; if (k.x < 4) k.x = 4; }
 	}
 	return k;
@@ -1757,6 +2338,10 @@ static void draw_box(int c, int text) {
 	set_outline(c, 0);
 	if (text == say_text && state != ST_MENU && (state == ST_SAY || back_state == ST_SAY)) {
 		const char *lim = state == ST_SAY ? say_lim() : say_buf + strlen(say_buf);
+		{	/* on-screen guard: a page that would run past the bottom slides up */
+			int npg = nlines - say_page * say_ps; if (npg > say_ps) npg = say_ps;
+			if (npg > 0 && k.y + npg * LH(k.font) > SCR_H - 2) { k.y = SCR_H - 2 - npg * LH(k.font); if (k.y < 2) k.y = 2; }
+		}
 		for (int i = 0; i < say_ps && say_page * say_ps + i < nlines; i++) {
 			int l = say_page * say_ps + i;
 			if (ls[l] >= lim && !(ls[l] == lim && le[l] == lim)) break;
@@ -1766,8 +2351,10 @@ static void draw_box(int c, int text) {
 		if ((lim >= page_end() || say_hold) && ((now_ms() / 400) & 1)) fill_rect(SCR_W - 16, by + bh - 10, 6, 6, tc);
 		if (prefs.afm) draw_text(FU, SCR_W - 50, by + 2, "Auto", NULL, 0xA0FFFFFF, 0);
 	} else if (text >= 0) {
-		const char *a[MAXLINES], *b[MAXLINES]; const char *t = xs(text); int n = wrap(k.font, t, k.w, a, b);
-		for (int i = 0; i < box_lines && i < n; i++) draw_line(k.font, col_x(&k, a[i], b[i]), k.y + i * LH(k.font), t, a[i], b[i], tc, 1);
+		const char *a[MAXLINES], *b[MAXLINES]; const char *t = text == menu_caption ? menu_cap_text() : xs(text); int n = wrap(k.font, t, k.w, a, b);
+		const SayRow *r = say_row(c); int free_ = r && r->y != -99999, nmax = free_ ? n : box_lines;      /* free text shows whole */
+		if (free_ && n > 0 && k.y + n * LH(k.font) > SCR_H - 2) { k.y = SCR_H - 2 - n * LH(k.font); if (k.y < 2) k.y = 2; }
+		for (int i = 0; i < nmax && i < n; i++) draw_line(k.font, col_x(&k, a[i], b[i]), k.y + i * LH(k.font), t, a[i], b[i], tc, 1);
 	}
 	text_outline = 0;
 }
@@ -1817,6 +2404,18 @@ static void draw_list(void) {
 	}
 }
 
+/* area of the text recorded this frame that a panel at x..x+w, top..bottom would cover; *must = caption text area */
+static long choice_cover(int x, int w, int top, int bottom, int *must) {
+	long a = 0; int m = 0;
+	for (int i = 0; i < ntxr; i++) {
+		int x0 = txr[i].x0 > x - 3 ? txr[i].x0 : x - 3, x1 = txr[i].x1 < x + w + 3 ? txr[i].x1 : x + w + 3;
+		int y0 = txr[i].y0 > top ? txr[i].y0 : top, y1 = txr[i].y1 < bottom ? txr[i].y1 : bottom;
+		if (x1 <= x0 || y1 <= y0) continue;
+		a += (long)(x1 - x0) * (y1 - y0); if (txr[i].p == 2) m += (x1 - x0) * (y1 - y0);
+	}
+	if (must) *must = m;
+	return a;
+}
 /* script choice menus: rows (wrapped to 2 lines), scrolling with a bar when they do not fit; the say box below
  * only when the menu has a caption line. With the game's GUI: its choice_idle/hover Frames, width and colours. */
 static void draw_choices(int caption) {
@@ -1833,6 +2432,45 @@ static void draw_choices(int caption) {
 		int cx = gx + skin.choice_x + skin.choice_w / 2;         /* the column's centre in the game */
 		rw = w; rx = cx - rw / 2; if (rx + rw > SCR_W - 10) rx = SCR_W - 10 - rw; if (rx < 6) rx = 6;
 		if (padl < 6) padl = 6; if (padr < 6) padr = 6;
+	}
+	int at_bottom = 0;
+	{	/* keep clear of the text on screen: the game's place when the readable panel covers no text there; else
+		 * the largest text-free area at least 45% of the screen wide (bands between text rows at full width, or the
+		 * columns beside it); else the spot covering the least text (the caption weighs most). Rows scroll. */
+		int need = 2 * lh + pad_t + pad_b, minw = SCR_W * 45 / 100;
+		if (choice_cover(rx, rw, top, bottom, NULL)) {
+			bottom = SCR_H - 6;                       /* moving anyway: the whole screen below the text counts (the box's text is in txr) */
+			int L = 6, R = SCR_W - 10, ba = 0, bx = 0, bw = 0, bt = 0, bb = 0;
+			int ys[TXR_MAX], ye[TXR_MAX], k = 0, xmin = SCR_W, xmax = 0;
+			for (int i = 0; i < ntxr; i++) if (txr[i].y1 > top && txr[i].y0 < bottom && txr[i].x1 > L && txr[i].x0 < R) {
+				ys[k] = txr[i].y0 - 4; ye[k] = txr[i].y1 + 4; k++;
+				if (txr[i].x0 < xmin) xmin = txr[i].x0; if (txr[i].x1 > xmax) xmax = txr[i].x1;
+			}
+			for (int i = 1; i < k; i++) for (int j = i; j > 0 && ys[j] < ys[j - 1]; j--) {     /* by top edge */
+				int t = ys[j]; ys[j] = ys[j - 1]; ys[j - 1] = t; t = ye[j]; ye[j] = ye[j - 1]; ye[j - 1] = t; }
+			#define CAND(x_, w_, t_, b_) do { int a_ = (w_) * ((b_) - (t_)); \
+				if ((w_) >= minw && (b_) - (t_) >= need && a_ > ba) { ba = a_; bx = x_; bw = w_; bt = t_; bb = b_; } } while (0)
+			int y = top;                              /* full-width bands between the text rows */
+			for (int i = 0; i <= k; i++) {
+				int e = i < k ? ys[i] : bottom; if (e > bottom) e = bottom;
+				CAND(L, R - L, y, e);
+				if (i < k && ye[i] > y) y = ye[i];
+			}
+			CAND(L, xmin - 4 - L, top, bottom);       /* full-height columns beside the text */
+			CAND(xmax + 4, R - xmax - 4, top, bottom);
+			#undef CAND
+			if (ba) { at_bottom = bt > top; rx = bx; rw = bw; top = bt; bottom = bb; }
+			else {                                    /* covering something is unavoidable: the spot covering the least */
+				long best = -1; int x0 = rx + (rw - minw) / 2, px = x0, bd = 0;
+				for (int x = L; x + minw <= R; x += 2) {
+					int must; long c = choice_cover(x, minw, top, bottom, &must) + (long)must * 1000000L;
+					int d = x > x0 ? x - x0 : x0 - x;
+					if (best < 0 || c < best || (c == best && d < bd)) { best = c; px = x; bd = d; }
+				}
+				rw = minw; rx = px;
+			}
+		}
+		if (rx < 6) rx = 6; if (rx + rw > SCR_W - 10) rx = SCR_W - 10 - rw;
 	}
 	int maxw = rw - padl - padr;
 	if (pad_t < 2) pad_t = 2; if (pad_b < 3) pad_b = 3;
@@ -1865,7 +2503,7 @@ static void draw_choices(int caption) {
 	if (last <= list.sel) last = list.sel + 1;
 	int scrolling = first > 0 || last < n;
 	int panel_h = scrolling ? avail : all;                  /* stable: the whole menu, or the whole space */
-	if (!scrolling) top += (avail - all) / 2;               /* everything fits: centre */
+	if (!scrolling) top += at_bottom ? avail - all : (avail - all) / 2;   /* everything fits: centre (moved below text: at the bottom) */
 	if (!themed) fill_rect(rx - 6, top - 4, rw + 12 + 8, panel_h + 8, 0xF00C0808);          /* opaque panel */
 	if (themed && skin.choice_bd >= 0) draw_image_box(skin.choice_bd, gx, gy, gw, gh, 0xFFFFFFFF);   /* the game's backdrop */
 	if (themed && !(skin.chb[0] | skin.chb[1] | skin.chb[2] | skin.chb[3]))       /* borderless text buttons: a subtle panel for contrast */
@@ -1917,7 +2555,7 @@ static void draw_history(void) {
 }
 
 static void render(void) {
-	frame_no++;
+	frame_no++; ntxr = 0; txr_prio = 0;
 	void *buf = pspurp_flip_next_draw(&flip);
 	sceGuStart(GU_DIRECT, gu_list);
 	sceGuDrawBufferList(GU_PSM_8888, pspurp_flip_vram_off(buf), BUF_W);
@@ -1946,7 +2584,8 @@ static void render(void) {
 				float w = sinf((float)e * 6.2832f / 100.f) * (0.5f + 0.5f * k);
 				shake_x = tr_d2 * w; shake_y = tr_d3 * w;
 			}
-			draw_scene(shown, nshown); shake_x = shake_y = 0; scr_draw();
+			draw_scene(shown, nshown); shake_x = shake_y = 0;
+			txr_prio = 1; scr_draw(); txr_prio = 0;
 		}
 		move_t = 1;
 		if (state == ST_TRANS && tr_kind != 4 && tr_kind != 5) {
@@ -1966,15 +2605,18 @@ static void render(void) {
 		if (over && back_state == ST_SYS) st = ST_SAY;
 		if (st == ST_SAY && !(box_hidden && state == ST_SAY)) draw_box(say_char, say_text);
 		if (st == ST_MENU) {
-			int cap = menu_caption >= 0 && *xs(menu_caption);
+			int cap = menu_caption >= 0 && *menu_cap_text();
 			if (state == ST_MENU) {              /* caption box only as tall as its text: more room for the choices */
 				const char *a2[MAXLINES], *b2[MAXLINES];
-				int nlc = cap ? wrap(FD, xs(menu_caption), say_wrap_w, a2, b2) : 1;     /* the caption alone: stable per menu */
+				SayCol kc = say_col(menu_caption_char, 0);
+				int nlc = cap ? wrap(kc.font, menu_cap_text(), kc.w, a2, b2) : 1;     /* the caption alone, in its speaker's column: stable per menu */
 				box_lines = nlc < 1 ? 1 : nlc > BOX_LINES ? BOX_LINES : nlc;
+				{ const SayRow *r = say_row(menu_caption_char); if (r && r->y != -99999) box_lines = 1; }   /* free text: not in the box */
 			}
+			txr_prio = 2;                        /* the caption first: the choice panel keeps clear of its text */
+			if (cap) draw_box(menu_caption_char, menu_caption);
+			txr_prio = 0;
 			if (state == ST_MENU) draw_choices(cap);
-			if (state == ST_MENU && list_trunc) draw_box_str(-1, list.text[list.sel]);
-			else if (cap) draw_box(menu_caption_char, menu_caption);
 			box_lines = BOX_LINES;
 		}
 		if (state == ST_INPUT) draw_input();
@@ -2030,27 +2672,43 @@ static void end_cutscene(void) {
 
 /* ---- persistent data: persistent.* variables live in <game>/saves/persistent.bin (by name, so they survive a
  * reconversion), are not reset by Start and not overwritten by loading a save */
-static void pers_save(void) {
+static void pers_save(void) {         /* RPS2: object table, then (name, value) per persistent variable */
 	char p[320], pt[320]; snprintf(p, sizeof p, "%s/persistent.bin", save_dir); snprintf(pt, sizeof pt, "%s/persistent.tmp", save_dir);
-	SceUID f = sceIoOpen(pt, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
 	pers_dirty = 0;
-	if (f < 0) return;
-	sceIoWrite(f, "RPS1", 4);
-	for (int i = 0; i < nvar; i++) {
-		if (!is_pers[i] || var_str[i] >= 2) continue;      /* list values stay with the saves */
-		const char *nm = str[var_name[i]]; unsigned char l = (unsigned char)strlen(nm), t = var_str[i];
-		sceIoWrite(f, &l, 1); sceIoWrite(f, nm, l); sceIoWrite(f, &t, 1);
-		if (t) { const char *v = str[vars[i] >= 0 && vars[i] < nstr ? vars[i] : nstr]; unsigned short vl = (unsigned short)strlen(v); sceIoWrite(f, &vl, 2); sceIoWrite(f, v, vl); }
-		else sceIoWrite(f, &vars[i], 4);
+	Buf o = { 0 };
+	bput(&o, "RPS2", 4);
+	if (!gx_begin()) return;
+	for (int i = 0; i < nvar; i++) if (is_pers[i]) gx_add(vars[i], var_str[i]);
+	put_graph(&o);
+	for (int i = 0; i < nvar; i++) if (is_pers[i]) { bput_s(&o, str[var_name[i]]); put_val(&o, vars[i], var_str[i]); }
+	gx_end();
+	SceUID f = o.err ? -1 : sceIoOpen(pt, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+	if (f >= 0) {
+		int ok = sceIoWrite(f, o.b, o.n) == o.n; sceIoClose(f);
+		if (ok) { sceIoRemove(p); sceIoRename(pt, p); }      /* a power loss never leaves a half-written file */
 	}
-	sceIoClose(f);
-	sceIoRemove(p); sceIoRename(pt, p);            /* a power loss never leaves a half-written file */
+	free(o.b);
 }
 static void pers_load(void) {
 	is_pers = calloc(nvar + 1, 1);
 	for (int i = 0; i < nvar; i++) is_pers[i] = !strncmp(str[var_name[i]], "persistent.", 11);
 	char p[320]; int len; snprintf(p, sizeof p, "%s/persistent.bin", save_dir);
 	unsigned char *b = slurp(p, &len), *q = b;
+	if (b && len >= 4 && !memcmp(b, "RPS2", 4)) {
+		Rd r = { b + 4, b + len, 0 }; int miss = 0, n = 0;
+		gc_lock++;
+		if (rd_graph(&r, &miss) == 0) while (r.p < r.e && !r.bad) {
+			char nm[256]; snprintf(nm, sizeof nm, "%s", rd_s(&r)); int v, t;
+			if (!rd_val(&r, &v, &t)) { miss++; continue; }
+			for (int i = 0; i < nvar; i++) if (is_pers[i] && !strcmp(str[var_name[i]], nm)) {
+				vars[i] = v; var_str[i] = (unsigned char)t;
+				if (t == 0 || t == 1 || t == 4) { var_init[i] = v; var_str_init[i] = (unsigned char)t; }
+				n++;
+			}
+		}
+		free(gx_list); gx_list = NULL; gx_n = 0; gc_lock--;
+		free(b); lr_printf("persistent", "%d values (%d missing)", n, miss); return;
+	}
 	if (!b || len < 4 || memcmp(b, "RPS1", 4)) { free(b); return; }
 	q += 4; int n = 0;
 	unsigned char *end = b + len;
@@ -2072,23 +2730,45 @@ static void pers_load(void) {
 	lr_printf("persistent", "%d values", n);
 }
 
-/* debug.txt flag 1024: a watchdog thread logs where the main thread is every 5 s (finds hangs) */
+/* watchdog thread: every 3 s a breadcrumb (label + offset, state, top screen, movie) when it changed, and one line when
+ * the main thread stops drawing, so a freeze leaves a trace in lastrun.log; debug.txt flag 1024: the full line every 5 s */
 static volatile int wd_where;
+static int label_at(int at);
 static int watchdog_main(SceSize a, void *b) {
-	(void)a; (void)b; unsigned last = 0;
-	for (;;) { sceKernelDelayThread(5000000); lr_printf("watchdog", "frame=%u state=%d pc=%d where=%d lq=%d,%d,%d,%d", frame_no, state, pc, wd_where, lq_state[0], lq_state[1], lq_state[2], lq_state[3]); if (frame_no == last) lr_line("watchdog", "main thread not drawing"); last = frame_no; }
+	(void)a; (void)b; unsigned last = 0, stuck = 0; char prev_crumb[200] = "";
+	for (;;) {
+		sceKernelDelayThread(debug_flags & 1024 ? 5000000 : 3000000);
+		if (debug_flags & 1024) lr_printf("watchdog", "frame=%u state=%d pc=%d where=%d lq=%d,%d,%d,%d", frame_no, state, pc, wd_where, lq_state[0], lq_state[1], lq_state[2], lq_state[3]);
+		char c[200]; int at = pc, li = label_at(at), ss = nsshown > 0 && nsshown <= MAXSS ? sshown[nsshown - 1].scr : -1, cf = cut_file;
+		snprintf(c, sizeof c, "%s+%d state=%d screen=%s movie=%s", li >= 0 ? str[label_name[li]] : "-", li >= 0 ? at - label_pc[li] : at, state,
+		         ss >= 0 && ss < nscr ? str[sdefs[ss].name] : "-", cf >= 0 && cf < nfile ? str[files[cf].path] : "-");
+		if (strcmp(c, prev_crumb)) { lr_line("crumb", c); snprintf(prev_crumb, sizeof prev_crumb, "%s", c); }
+		if (frame_no == last) { if (!stuck++) lr_printf("watchdog", "main thread not drawing (where=%d %s)", wd_where, c); }
+		else stuck = 0;
+		last = frame_no;
+	}
 	return 0;
 }
 
 static void begin_game(void) {
 	for (int i = 0; i < nvar; i++) if (!is_pers || !is_pers[i]) { if (var_str_init[i] >= 2) var_list_reset(i); else { vars[i] = var_init[i]; var_str[i] = var_str_init[i]; } }
+	vm_frames_clear(); in_focus = in_focus_f = 0;
+	py_run_init();
 	scr_reset();
-	sp = 0; nshown = nprev = 0; pc = start_pc; nhist = 0; box_hidden = 0; voice_n = 0; nvl_n = 0; cam_prog = -1;
+	sp = 0; nshown = nprev = 0; memset(atl_base, 0, sizeof atl_base); pc = start_pc; nhist = 0; box_hidden = 0; voice_n = 0; nvl_n = 0; cam_prog = -1; say_char = say_text = -1;
 	{	/* testing: <game>/jump.txt names a label the new game starts at (the rig reaches deep scenes directly) */
 		char p[320]; int l; snprintf(p, sizeof p, "%s/jump.txt", game_dir); unsigned char *a = slurp(p, &l);
-		if (a) {
-			char *e = (char *)a; while (*e && *e != '\n' && *e != '\r' && *e != ' ') e++; *e = 0;
-			for (int i = 0; i < nlabel; i++) if (!strcmp(str[label_name[i]], (char *)a)) { pc = label_pc[i]; lr_printf("note", "jump.txt: %s", (char *)a); break; }
+		if (a) {     /* "<label> [var=value ...]": a string value is one of the game's strings, else a number */
+			char *tok = strtok((char *)a, " \r\n");
+			for (int i = 0; tok && i < nlabel; i++) if (!strcmp(str[label_name[i]], tok)) { pc = label_pc[i]; lr_printf("note", "jump.txt: %s", tok); break; }
+			while ((tok = strtok(NULL, " \r\n"))) {
+				char *eq = strchr(tok, '='); if (!eq) continue; *eq++ = 0;
+				for (int v = 0; v < nvar; v++) if (!strcmp(str[var_name[v]], tok)) {
+					int sid = -1; for (int k = 0; k < nstr; k++) if (!strcmp(str[k], eq)) { sid = k; break; }
+					if (sid >= 0 && !(eq[0] >= '0' && eq[0] <= '9')) { vars[v] = sid; var_str[v] = 1; } else { vars[v] = atoi(eq); var_str[v] = 0; }
+					lr_printf("note", "jump.txt: %s=%s", tok, eq); break;
+				}
+			}
 			free(a);
 		}
 	}
@@ -2170,6 +2850,11 @@ static void update(void) {
 		list_nav();
 		if (pressed(PSP_CTRL_CROSS) || (autoplay_ms && el >= 1500)) {
 			int v = list.val[list.sel];
+			static int load_txt_done;              /* testing: <game>/load.txt = slot the autoplay run loads instead of Start */
+			if (autoplay_ms && !load_txt_done++) {
+				char p[320]; int l; snprintf(p, sizeof p, "%s/load.txt", game_dir); unsigned char *a = slurp(p, &l);
+				if (a) { int sl = atoi((char *)a); free(a); lr_printf("note", "load.txt: slot %d -> %d", sl, load_game(sl, 1)); if (state != ST_TITLE) break; }
+			}
 			if (v == 1 || autoplay_ms) begin_game();
 			else if (v == 2) open_slots(0, ST_TITLE);
 			else if (v == 3) open_prefs(ST_TITLE);
@@ -2192,12 +2877,18 @@ static void update(void) {
 		break;
 	case ST_SLOTS:
 		list_nav();
+		if (slot_ask) {
+			int s = slot_ask, v = list.val[list.sel];
+			if (pressed(PSP_CTRL_CIRCLE) || (pressed(PSP_CTRL_CROSS) && v == 0)) { open_slots(0, back_state); list.sel = s - 1; }
+			else if (pressed(PSP_CTRL_CROSS) && v == 1) { slot_ask = 0; load_game(s, 1); }
+			break;
+		}
 		if (pressed(PSP_CTRL_CIRCLE)) { go_back(); break; }
 		if (pressed(PSP_CTRL_CROSS)) {
 			int v = list.val[list.sel], back = back_state;
 			if (v == 0) go_back();
 			else if (slots_saving) { save_game(v); int keep = list.sel; open_slots(1, back); list.sel = keep; }
-			else if (load_game(v) < 0) lr_printf("warn", "slot %d empty or from another script", v);
+			else { int st = load_game(v, 0); if (st != SV_OK && st != SV_EMPTY) { lr_printf("load", "slot=%d status=%d", v, st); slot_question(v, st); } }
 		}
 		break;
 	case ST_PREFS:
@@ -2216,15 +2907,15 @@ static void update(void) {
 		if ((adv && el > 300) || (el > 1500 && movie_active == cut_file && vn_movie_state() != VN_MOVIE_PLAYING)) end_cutscene();
 		break;
 	case ST_INPUT:
-		if (autoplay_ms && el > 1500) { input_done(); run(); break; }
-		if (pressed(PSP_CTRL_UP)) in_row = (in_row + 5) % 6;
-		if (pressed(PSP_CTRL_DOWN)) in_row = (in_row + 1) % 6;
-		if (pressed(PSP_CTRL_LEFT)) in_col = in_row == 5 ? (in_col < 4 ? 8 : in_col < 8 ? 0 : 4) : (in_col + 12) % 13;
-		if (pressed(PSP_CTRL_RIGHT)) in_col = in_row == 5 ? (in_col < 4 ? 4 : in_col < 8 ? 8 : 0) : (in_col + 1) % 13;
+		if (autoplay_ms && el > 1500) { if (in_scr && !in_len) input_type('a'); input_done(); if (state == ST_RUN) run(); break; }
+		if (pressed(PSP_CTRL_UP)) in_row = (in_row + KB_ROWS) % (KB_ROWS + 1);
+		if (pressed(PSP_CTRL_DOWN)) in_row = (in_row + 1) % (KB_ROWS + 1);
+		if (pressed(PSP_CTRL_LEFT)) in_col = in_row == KB_ROWS ? (in_col < 4 ? 8 : in_col < 8 ? 0 : 4) : (in_col + 12) % 13;
+		if (pressed(PSP_CTRL_RIGHT)) in_col = in_row == KB_ROWS ? (in_col < 4 ? 4 : in_col < 8 ? 8 : 0) : (in_col + 1) % 13;
 		if (pressed(PSP_CTRL_CROSS)) { input_key(); if (state == ST_RUN) run(); }
 		else if (pressed(PSP_CTRL_CIRCLE) || pressed(PSP_CTRL_SQUARE)) { if (in_len) in_buf[--in_len] = 0; }
-		else if (pressed(PSP_CTRL_TRIANGLE)) { if (in_len < in_max) { in_buf[in_len++] = ' '; in_buf[in_len] = 0; } }
-		else if (pressed(PSP_CTRL_START)) { input_done(); run(); }
+		else if (pressed(PSP_CTRL_TRIANGLE)) input_type(' ');
+		else if (pressed(PSP_CTRL_START)) { input_done(); if (state == ST_RUN) run(); }
 		break;
 	case ST_END:
 		if (autoplay_ms && el > 2000) { exit_requested = 1; break; }
@@ -2269,17 +2960,20 @@ static void log_stats(const char *when) {
 }
 
 static void leave(const char *reason) {
+	lr_printf("quit", "requested (%s)", reason);          /* breadcrumbs: a freeze on the way out shows the last step */
 	log_stats("exit");
 	if (pers_dirty) pers_save();
 	lr_exit(reason);
 	vn_movie_close();
-	vn_audio_shutdown();
-	lr_line("note", "audio stopped");
+	lr_line("quit", "movie closed");
+	vn_audio_shutdown();                                  /* bounded: 0.6 s per thread, then terminated */
+	lr_line("quit", "audio stopped");
 	if (return_path[0]) {
 		static char err[256], tag[48];
 		snprintf(tag, sizeof tag, "pspurp-return=%s", reason);
 		const char *av[2] = { return_path, tag };
 		lr_leave(return_path);
+		lr_printf("quit", "loadexec %s", return_path);
 		psp_exec_eboot(return_path, 2, av, own_dir, err, sizeof err);
 		lr_printf("note", "chain-load failed: %s", err);
 	}
@@ -2350,7 +3044,7 @@ int main(int argc, char *argv[]) {
 	unsigned fr = (unsigned)sceKernelTotalFreeMemSize() / 1024;
 	lr_printf("mem", "free_kb=%u max_kb=%u heap_kb=%u", fr, (unsigned)sceKernelMaxFreeMemSize() / 1024, lr_heap_kb_value());
 	unsigned heap_kb = lr_heap_kb_value();
-	tex_budget = heap_kb > 40000 ? 16u << 20 : 6u << 20;          /* 64 MB model: 16 MB of textures, 32 MB: 6 MB */
+	tex_budget = heap_kb > 40000 ? 24u << 20 : 6u << 20;          /* 64 MB model: 24 MB of textures (STP peaks at 24 MB heap with 16), 32 MB: 6 MB */
 	{
 		char p[320]; int l; snprintf(p, sizeof p, "%s/autoplay.txt", game_dir); unsigned char *a = slurp(p, &l);
 		if (a) { autoplay_ms = atoi((char *)a); const char *sp2 = strchr((char *)a, ' '); autoplay_skip = sp2 ? atoi(sp2 + 1) : 0; free(a); }
@@ -2361,7 +3055,15 @@ int main(int argc, char *argv[]) {
 	pak_open();
 	lr_printf("data", "%s (%d members)", pak_file[0] ? pak_file : "loose files", npak);
 	load_script();
+	{	/* texture budget from the heap actually left after the script: 12 MB stays free for audio, movies, screens and
+		 * peaks (STP: 8 MB outside textures at its peak); never above the model default, never below 6 MB */
+		struct mallinfo mi = mallinfo(); unsigned left = heap_kb * 1024u > (unsigned)mi.uordblks ? heap_kb * 1024u - mi.uordblks : 0;
+		unsigned cap = left > (12u << 20) ? left - (12u << 20) : 0;
+		if (cap < tex_budget) tex_budget = cap < (6u << 20) ? 6u << 20 : cap;
+	}
+	py_setup(lr_heap_kb_value());
 	pers_load();
+	py_run_init();
 	unsigned t1 = now_us();
 	load_font();
 	skin_init();
@@ -2384,7 +3086,8 @@ int main(int argc, char *argv[]) {
 	lr_milestone("booted");
 	open_title();
 	unsigned last_stats = now_ms();
-	if (debug_flags & 1024) { SceUID w = sceKernelCreateThread("vn watchdog", watchdog_main, 0x18, 0x2000, PSP_THREAD_ATTR_USER, NULL); if (w >= 0) sceKernelStartThread(w, 0, NULL); }
+	{ SceUID w = sceKernelCreateThread("vn watchdog", watchdog_main, 0x18, 0x2000, PSP_THREAD_ATTR_USER, NULL); if (w >= 0) sceKernelStartThread(w, 0, NULL); }
+	lr_printf("mem", "after_init free_kb=%u max_kb=%u (the HOME menu overlay needs a 272 KB block)", (unsigned)sceKernelTotalFreeMemSize() / 1024, (unsigned)sceKernelMaxFreeMemSize() / 1024);
 	while (!exit_requested) {
 		wd_where = 0; update();
 		wd_where = 1; loader_collect();

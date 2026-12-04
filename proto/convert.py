@@ -13,7 +13,7 @@ and the decompiled text is parsed for a statement subset. Writes:
   report.txt   compatibility report
 Run with python3 -I.
 """
-import sys, os, io, re, ast, zlib, struct, pickle, pathlib, subprocess, collections, shutil, time
+import sys, os, io, re, ast, zlib, bisect, struct, pickle, pathlib, subprocess, collections, shutil, time
 from PIL import Image, ImageFont, ImageDraw
 import numpy as np
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -22,6 +22,7 @@ import psmf
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import screens as SCR      # screen-language subset (screens.py)
+import pycompile as PY     # python blocks with control flow, game functions / Action classes (pycompile.py)
 UNRPYC = HERE.parent / 'third_party' / 'unrpyc'
 SW, SH = 480, 272
 
@@ -68,20 +69,42 @@ class VFS:
                     self.files[rel] = p
         self.lower = {n.lower(): n for n in list(self.files) + list(self.arch)}
     def names(self): return sorted(set(self.files) | set(self.arch))
+    def ident(self, n):
+        """identity of a game file for the asset cache: (archive name, size, mtime, member offset, length) or
+        (path, size, mtime); None when unknown"""
+        try:
+            if n in self.arch:
+                p, (o, l, pre) = self.arch[n]; st = p.stat()
+                return (p.name, st.st_size, int(st.st_mtime), o, l, len(pre))
+            if n in self.files:
+                st = self.files[n].stat(); return (n, st.st_size, int(st.st_mtime))
+        except (OSError, TypeError):
+            pass
+        return None
     def find(self, name, dirs=('',)):
         for d in dirs:
             n = self.lower.get((d + name).lower().replace('\\', '/'))
             if n: return n
         return None
     def read(self, n):
+        READ['reads'] += 1
         if n in self.arch:
             p, (o, l, pre) = self.arch[n]
             with open(p, 'rb') as f:
-                f.seek(o); return pre + f.read(l - len(pre))
-        return self.files[n].read_bytes()
+                f.seek(o); d = pre + f.read(l - len(pre)); READ['bytes'] += len(d); return d
+        d = self.files[n].read_bytes(); READ['bytes'] += len(d); return d
 
 # ----------------------------------------------------------------------------------------------- report
+# script.bin format: 3 = Python path A (floats, dynamic text pictures, new opcodes); the player refuses others
+SCRIPT_VERSION = 5               # 4: classes / objects (PYC1, heap values); 5: run-time strings, comprehensions, SCALL; the player still reads 3
 LOG = collections.Counter(); EXAMPLES = {}
+PHASE = {}                       # seconds per conversion phase (report: "phases")
+_T = [time.time()]
+def phase(name):
+    """close the running phase under `name` (time since the previous mark)"""
+    now = time.time(); PHASE[name] = PHASE.get(name, 0) + now - _T[0]; _T[0] = now
+READ = collections.Counter()     # bytes / reads from the game's files
+AUD_T = collections.Counter()    # sound conversion seconds / count / MB per kind (thread time)
 def unsup(kind, text=''):
     LOG[kind] += 1
     EXAMPLES.setdefault(kind, text.strip()[:100])
@@ -150,12 +173,13 @@ class Game:
         self.places = []; self.placeidx = {}
         self.fixups = []            # (code index, label name)
         self.label_pc = {}
+        self.stmt_pos = []          # (code index, Line) of every compiled statement: label fingerprints (LFP1)
         self.stmt_total = 0; self.stmt_ok = 0
         self.screen_w, self.screen_h = 1280, 720
         self.name = 'Ren\'Py game'
         self.layer_hints = []; self.layerz = {'master': 0}; self.overrides = {}
         self.scene_layers = {}; self.master_scenes = []    # `scene` statements per layer (layer-order guess)
-        self.movies = []; self.movie_music = set(); self.nocrop = set(); self.funcs = {}; self.inline_depth = 0; self.list_inits = []
+        self.movies = []; self.movie_music = set(); self.nocrop = set(); self.funcs = {}; self.pyfuncs = {}; self.pyclasses = {}; self.decls = set(); self.inline_depth = 0; self.list_inits = []
         self.atlimg = [];          # image ATL blocks rendered at convert time (atlimg_assets)
         self.atl_src = {}; self.atl_words = []; self.atl_idx = {}
     def s(self, text):
@@ -179,7 +203,7 @@ def collect(lines, in_init=False):
         if w in ('define', 'default'):
             m = re.match(r'(?:define|default)\s+(?:-?\d+\s+)?([\w.]+)\s*(?:\+|\|)?=\s*(.*)$', t)
             if m:
-                G.defines[m.group(1)] = m.group(2)
+                G.defines[m.group(1)] = m.group(2); G.decls.add(m.group(1))
                 if w == 'default' or m.group(1).startswith('persistent.'): G.vars.setdefault(m.group(1), m.group(2))
         elif w == 'image':
             m = re.match(r'image\s+([^=:]+?)\s*(=\s*(.*)|:)$', t)
@@ -198,10 +222,15 @@ def collect(lines, in_init=False):
         elif w == 'label':
             m = re.match(r'label\s+([\w.]+)', t)
             if m: G.labels[m.group(1)] = ln
+            m2 = re.match(r'label\s+([\w.]+)\s*(\(.*\))\s*:', t)
+            if m2:
+                try: G.__dict__.setdefault('label_params', {})[m2.group(1)] = ast.parse('def f%s: pass' % m2.group(2)).body[0].args
+                except SyntaxError: pass
             collect(ln.kids)
         elif w == 'init':
             collect(ln.kids, True)
         elif w == 'python' or t.startswith('init python') or t.startswith('python early'):
+            PY.collect_block(ln)
             for k in ln.kids:                 # simple helper functions: inlined at their call sites
                 m = re.match(r'def\s+(\w+)\s*\(([^)]*)\)\s*:', k.text)
                 if m:
@@ -211,10 +240,12 @@ def collect(lines, in_init=False):
                 m = re.search(r'gui\.init\(\s*(\d+)\s*,\s*(\d+)', k.text)
                 if m: G.screen_w, G.screen_h = int(m.group(1)), int(m.group(2))
                 m = re.match(r'\$?\s*([A-Za-z_][\w.]*)\s*=\s*(.+)$', k.text)
-                if m and not m.group(1).startswith(('config.', 'gui.', 'style.', 'build.')): G.defines.setdefault(m.group(1), m.group(2))
+                if m and not m.group(1).startswith(('config.', 'gui.', 'style.', 'build.')):
+                    G.defines.setdefault(m.group(1), m.group(2))
+                    if (in_init or not t.startswith('python')) and k in ln.kids: G.decls.add(m.group(1))   # init python: set at init time
         elif in_init and t.startswith('$'):
             m = re.match(r'\$\s*([A-Za-z_][\w.]*)\s*=\s*(.+)$', t)
-            if m: G.defines.setdefault(m.group(1), m.group(2))
+            if m: G.defines.setdefault(m.group(1), m.group(2)); G.decls.add(m.group(1))
         elif w in ('screen', 'style', 'translate', 'testcase', 'init offset', 'python'):
             pass
         elif ln.kids:
@@ -315,13 +346,13 @@ def atl_apply(p, text):
         v, j = val(i + 1)
         if k in ('xalign', 'yalign') and isinstance(v, (int, float)):
             a = k[0]; p[a + 'pos'] = float(v); p[a + 'anchor'] = float(v); ok = True
-        elif k == 'align' and isinstance(v, list) and len(v) == 2:
+        elif k == 'align' and isinstance(v, list) and len(v) == 2 and all(isinstance(x, (int, float)) for x in v):
             p['xpos'] = p['xanchor'] = float(v[0]); p['ypos'] = p['yanchor'] = float(v[1]); ok = True
         elif k in ('xpos', 'ypos', 'xanchor', 'yanchor', 'xoffset', 'yoffset', 'zoom', 'alpha') and isinstance(v, (int, float)):
             p[k] = v; ok = True
         elif k in ('xcenter', 'ycenter') and isinstance(v, (int, float)):
             p[k[0] + 'pos'] = v; p[k[0] + 'anchor'] = 0.5; ok = True
-        elif k in ('pos', 'anchor') and isinstance(v, list) and len(v) == 2:
+        elif k in ('pos', 'anchor') and isinstance(v, list) and len(v) == 2 and all(isinstance(x, (int, float)) for x in v):
             p['x' + k], p['y' + k] = v; ok = True
         elif k in ('xzoom', 'yzoom') and isinstance(v, (int, float)):
             if k == 'xzoom': p['xflip'] = v < 0           # mirror (negative xzoom)
@@ -348,16 +379,48 @@ A_END, A_SET, A_INTERP, A_PAUSE, A_REPEAT, A_BLOCK, A_PARALLEL = 0, 1, 2, 3, 4, 
 APROP = dict(xpos=1, ypos=2, xanchor=3, yanchor=4, xoffset=5, yoffset=6, zoom=7, xzoom=8, yzoom=9, alpha=10, rotate=11)
 WARPERS = dict(linear=0, ease=1, easein=2, easeout=3)
 ATL_WARPS = re.compile(r'(linear|ease|easein|easeout|ease_\w+|easein_\w+|easeout_\w+|warp)$')
+ATL_DYN_PROPS = ('xpos', 'ypos', 'xanchor', 'yanchor', 'xoffset', 'yoffset', 'zoom', 'xzoom', 'yzoom', 'alpha', 'rotate')
+def atl_words(text):
+    """ATL line -> words split at bracket depth 0 (values may be expressions: xpos cup_positions[0])"""
+    out = []; d = 0; cur = ''
+    for ch in text.strip().rstrip(':'):
+        if ch in '([{': d += 1
+        elif ch in ')]}': d -= 1
+        if ch.isspace() and d == 0:
+            if cur: out.append(cur); cur = ''
+        else: cur += ch
+    if cur: out.append(cur)
+    return out
+def atl_dynamic(text):
+    """a property or duration given by an expression (a variable) in this ATL line"""
+    ws = atl_words(text)
+    if ws and ATL_WARPS.match(ws[0]) and len(ws) > 1 and num(ws[1]) is None and not ws[1].startswith('('): return True
+    return any(w in ATL_DYN_PROPS and i + 1 < len(ws) and num(ws[i + 1]) is None and re.match(r'[A-Za-z_]', ws[i + 1])
+               and ws[i + 1] not in ('True', 'False', 'None') for i, w in enumerate(ws))
+def atl_props_dyn(ws):
+    """property words with expression values -> [(prop | 512, Raw(expr id))] + the static ones"""
+    out = []; i = 0
+    while i + 1 < len(ws):
+        k, v = ws[i], ws[i + 1]
+        if k in ATL_DYN_PROPS and num(v) is None and re.match(r'[A-Za-z_(]', v):
+            before = LOG.get('expression', 0); e = compile_expr(v)
+            if LOG.get('expression', 0) == before: out.append((APROP[k] | 512, Raw(e)))
+            else: unsup('ATL value expression', v)
+        else: out += atl_props([k, v])
+        i += 2
+    return out
 def atl_animated(kids):
     """needs the player's ATL engine: animation, or properties static placements lack (yzoom/rotate/xzoom scale)"""
     for k in walk(kids):
+        if atl_dynamic(k.text): return True
         w = k.text.split()[0].rstrip(':') if k.text.split() else ''
         if ATL_WARPS.match(w) or w in ('pause', 'repeat', 'parallel', 'block', 'rotate', 'yzoom') or re.fullmatch(r'\d*\.?\d+', w): return True
         m = re.search(r'\bxzoom\s+(-?[\d.]+)', k.text)
         if m and abs(float(m.group(1))) != 1: return True
     return False
 
-def fbits(v): return struct.unpack('<i', struct.pack('<f', float(v)))[0]
+class Raw(int): pass             # an ATL value word that is an expression id (property flag 512), not float bits
+def fbits(v): return int(v) if isinstance(v, Raw) else struct.unpack('<i', struct.pack('<f', float(v)))[0]
 
 def atl_props(toks):
     """property tokens -> [(prop word, float)]"""
@@ -377,7 +440,7 @@ def atl_props(toks):
     while i < len(toks):
         k = toks[i]; v, j = val(i + 1)
         if k in ('xalign', 'yalign'): pos(k[0] + 'pos', float(v) if isinstance(v, (int, float)) else v); pos(k[0] + 'anchor', float(v) if isinstance(v, (int, float)) else v)
-        elif k == 'align' and isinstance(v, list) and len(v) == 2:
+        elif k == 'align' and isinstance(v, list) and len(v) == 2 and all(isinstance(x, (int, float)) for x in v):
             for a, x in zip('xy', v): pos(a + 'pos', float(x)); pos(a + 'anchor', float(x))
         elif k in ('xcenter', 'ycenter') and isinstance(v, (int, float)): pos(k[0] + 'pos', v); pos(k[0] + 'anchor', 0.5)
         elif k in ('pos', 'anchor', 'offset') and isinstance(v, list) and len(v) == 2:
@@ -404,6 +467,17 @@ def atl_compile(kids, depth=0):
         elif w == 'pause' or re.fullmatch(r'\d*\.?\d+', w):
             v = num(toks[1] if w == 'pause' else w)
             out += [A_PAUSE, int((v or 0) * 1000)]
+        elif ATL_WARPS.match(w) and atl_dynamic(ln.text):        # ease cup_speed xpos cup_positions_real[0]
+            ws = atl_words(ln.text); d = num(ws[1]) if len(ws) > 1 else None
+            if isinstance(d, (int, float)): dw = int(d * 1000); rest = ws[2:]
+            else:
+                before = LOG.get('expression', 0); e = compile_expr(ws[1]); rest = ws[2:]
+                if LOG.get('expression', 0) != before: unsup('ATL interpolation (dynamic time)', ln.text); continue
+                dw = -1 - e                       # duration: seconds from an expression (player)
+            props = atl_props_dyn(rest)
+            for k in ln.kids: props += atl_props_dyn(atl_words(k.text))
+            wp = WARPERS.get(w, 1 if w.startswith('ease_') else 2 if w.startswith('easein') else 3 if w.startswith('easeout') else 0)
+            out += [A_INTERP, wp, dw, len(props)] + [x for p_, v in props for x in (p_, fbits(v))]
         elif ATL_WARPS.match(w):
             if w == 'warp': unsup('ATL warp function (linear)', ln.text); toks = toks[1:]
             d = num(toks[1]) if len(toks) > 1 else None
@@ -422,7 +496,7 @@ def atl_compile(kids, depth=0):
         elif toks[0][:1] in ('"', "'"):
             unsup('ATL displayable in transform (skipped)', ln.text)
         else:
-            props = atl_props(toks)
+            props = atl_props_dyn(atl_words(ln.text)) if atl_dynamic(ln.text) else atl_props(toks)
             if props: out += [A_SET, len(props)] + [x for p_, v in props for x in (p_, fbits(v))]
             elif w not in ('shader',) and not w.startswith('u_'): unsup('ATL statement ' + w, ln.text)
     return out
@@ -473,7 +547,11 @@ def disp_file(disp, depth=0):
     """displayable expression -> ('file', vfs name) | ('solid', rgba) | None"""
     if disp is None or depth > 8: return None
     d = disp.strip()
-    if d.startswith('__atl__'): return ('atlimg', int(d[7:]))
+    if d.startswith('__atl__'):
+        dt = atl_dyntext(G.atlimg[int(d[7:])])
+        if dt: return ('dyntext', dt)
+        sw = atl_dynfile(int(d[7:]), depth)
+        return sw if sw else ('atlimg', int(d[7:]))
     if d.startswith(('"', "'")):
         s = pystr(d)
         if s.startswith('#'): return ('solid', hexcolor(s))
@@ -495,13 +573,21 @@ def disp_file(disp, depth=0):
             a = call.args
             pairs = [(ast.unparse(a[i]) if not isinstance(a[i], ast.Constant) else a[i].value, a[i + 1]) for i in range(0, len(a) - 1, 2)]
             for k, (cond, disp_node) in enumerate(pairs):
-                v = static_eval(cond)
+                v = static_eval(cond, runtime=not getattr(G, 'assets_phase', False))
                 if v is None:      # decided at run time: the player evaluates the conditions (CSW1 section)
                     sw = cswitch(pairs[k:], depth)
                     if sw is not None: return sw
-                    unsup('ConditionSwitch condition unknown (first branch used)', cond); return disp_file(ast.unparse(disp_node), depth + 1)
+                    # fixed choice (pictures rendered at convert time): the catch-all branch when there is one (an
+                    # else-like condition: True / only != and 'not in' tests), else the first
+                    rest = pairs[k:]
+                    pick = next((p for p in rest if catch_all(p[0])), rest[0])
+                    unsup('ConditionSwitch condition unknown (catch-all or first branch used)', cond)
+                    return disp_file(ast.unparse(pick[1]), depth + 1)
                 if v: return disp_file(ast.unparse(disp_node), depth + 1)
             return disp_file(ast.unparse(pairs[-1][1]), depth + 1) if pairs else None
+        if fname == 'Text' and call.args and not isinstance(call.args[0], ast.Constant):
+            dt = dyn_text(call)
+            if dt: return ('dyntext', dt)
         if fname in ('At', 'Transform') and call.args:     # transforms (shaders, distortion) dropped: plain child
             if len(call.args) > 1 or call.keywords:
                 names = [ast.unparse(a) for a in call.args[1:]]
@@ -529,13 +615,120 @@ def disp_file(disp, depth=0):
     m = re.search(r'[\'"]([^\'"]+\.(?:png|jpg|jpeg|webp))[\'"]', d)   # degrade: first image file mentioned
     return disp_file(repr(m.group(1)), depth + 1) if m else None
 
+def catch_all(cond):
+    """a ConditionSwitch condition that holds for 'every other case': True, or only != / not in / not tests"""
+    if cond is True or str(cond).strip() in ('True', '1', 'else'): return True
+    try: t = ast.parse(str(cond), mode='eval').body
+    except SyntaxError: return False
+    cmps = [n for n in ast.walk(t) if isinstance(n, ast.Compare)]
+    return bool(cmps) and all(isinstance(op, (ast.NotEq, ast.NotIn, ast.IsNot)) for c in cmps for op in c.ops) \
+        and not any(isinstance(n, ast.BoolOp) and isinstance(n.op, ast.Or) for n in ast.walk(t))
+
+ATL_DISP = re.compile(r'''^(?:"|'|[A-Za-z_][\w.]*\()''')
+def atl_dyntext(kids):
+    """an image ATL block whose only displayable is Text(<expression>) -> (template sid, px*10, ABGR colour,
+    anchor x/y per mille) for a picture the player draws from its font at run time (dynamic text: the answer cards
+    of a minigame); None otherwise"""
+    disp = []; zoom = [1.0]; props = {}
+    def scan(ks, top):
+        for k in ks:
+            t = k.text.strip(); w = t.split(None, 1)[0].rstrip(':') if t else ''
+            if w == 'contains': scan(k.kids, False); continue
+            if w in ('block', 'parallel', 'choice', 'on', 'function'): return None
+            if w in ('repeat', 'pause') or re.fullmatch(r'\d*\.?\d+', w): continue      # (a jitter loop: drawn still)
+            if ATL_DISP.match(t) and not re.match(r'(linear|ease\w*|warp)\b', t):
+                m = re.match(r'(Text\(.*\))(.*)$', t)
+                disp.append(m.group(1) if m else t)
+                rest = m.group(2) if m else ''
+            else: rest = t
+            for m in ATL_PROPS.finditer(rest):
+                if m.group(1) == 'zoom': zoom[0] *= float(m.group(2))
+                elif top: props.setdefault(m.group(1), float(m.group(2)))
+        return True
+    if scan(kids, True) is None or len(disp) != 1: return None
+    try: call = ast.parse(disp[0], mode='eval').body
+    except SyntaxError: return None
+    return dyn_text(call, zoom[0], props)
+
+def dyn_path(expr):
+    """'dir/name ' + str(n) + '.png' -> [(condition source, file name)] for every game file the pattern matches"""
+    try: e = ast.parse(expr.strip(), mode='eval').body
+    except SyntaxError: return None
+    parts = []
+    def flat(n):
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add): flat(n.left); flat(n.right)
+        else: parts.append(n)
+    flat(e)
+    var = [p for p in parts if not (isinstance(p, ast.Constant) and isinstance(p.value, str))]
+    if len(parts) < 2 or len(var) != 1: return None
+    i = parts.index(var[0]); v = var[0]
+    while isinstance(v, ast.Call) and isinstance(v.func, ast.Name) and v.func.id in ('str', 'unicode') and len(v.args) == 1: v = v.args[0]
+    pre = ''.join(p.value for p in parts[:i]); suf = ''.join(p.value for p in parts[i + 1:])
+    out = []
+    for d0 in ('', 'images/'):
+        lo = (d0 + pre).lower(); ls = suf.lower()
+        for n in VFSI.names():
+            nl = n.lower()
+            if nl.startswith(lo) and nl.endswith(ls) and len(nl) > len(lo) + len(ls):
+                mid = n[len(lo):len(n) - len(ls)]
+                if '/' in mid: continue
+                val = int(mid) if re.fullmatch(r'-?\d+', mid) else mid
+                out.append(('%s == %r' % (ast.unparse(v), val), n))
+        if out: break
+    return out[:64] or None
+
+def atl_dynfile(idx, depth):
+    """an image ATL block showing a picture whose file name is built from a variable ("rorschach " + str(n) + ".png")
+    -> a run-time switch over the matching files, each a copy of the block with that file"""
+    if getattr(G, 'assets_phase', False): return None
+    cache = G.__dict__.setdefault('dynfile', {})
+    if idx in cache: return cache[idx]
+    cache[idx] = None
+    kids = G.atlimg[idx]
+    for k in walk(kids):
+        t = k.text.strip()
+        if not re.match(r'''^["'].*["']\s*\+|^str\(''', t) or '+' not in t: continue
+        alts = dyn_path(t)
+        if not alts: continue
+        pairs = []
+        for cond, name in alts:
+            def copy(ls):
+                out = []
+                for l in ls:
+                    nl = Line(l.ind, repr(name) if l is k else l.text, l.no, l.file); nl.kids = copy(l.kids); out.append(nl)
+                return out
+            G.atlimg.append(copy(kids))
+            pairs.append((cond, ast.Name('__atl__%d' % (len(G.atlimg) - 1), ast.Load())))
+        cache[idx] = cswitch(pairs, depth)
+        return cache[idx]
+    return None
+
+def dyn_text(call, zoom=1.0, props={}):
+    if not (isinstance(call, ast.Call) and ast.unparse(call.func) == 'Text' and call.args) or isinstance(call.args[0], ast.Constant): return None
+    e = call.args[0]
+    while isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id in ('str', 'unicode', '_', '__') and len(e.args) == 1: e = e.args[0]
+    before = LOG.get('expression', 0); eid = compile_expr(ast.unparse(e))
+    if LOG.get('expression', 0) != before: return None
+    kw = {k.arg: k.value for k in call.keywords}
+    size = kw.get('size'); size = size.value if isinstance(size, ast.Constant) and isinstance(size.value, (int, float)) else num_define('gui.text_size', 22)
+    col = kw.get('color'); col = ast.unparse(col) if col is not None else G.defines.get('gui.text_color')
+    cv_ = None
+    for _ in range(4):              # a literal, or a define naming one (gui.text_color)
+        if col is None: break
+        try: cv_ = ast.literal_eval(col); break
+        except Exception: col = G.defines.get(col.strip())
+    rgba = hexcolor(cv_) if isinstance(cv_, str) and cv_.startswith('#') else 0xffffffff
+    ax = props.get('xanchor', props.get('xalign', 0.5)); ay = props.get('yanchor', props.get('yalign', 1.0))
+    px10 = int(round(size * zoom * geom()[0] * 10))
+    return (G.s('\x01e%d\x02' % eid), px10, rgba, int(round(ax * 1000)), int(round(ay * 1000)))
+
 def cswitch(pairs, depth):
     """ConditionSwitch branches -> ('cswitch', index): [(expr id, file id)], the player picks the first true one"""
     if getattr(G, 'assets_phase', False): return None     # (pre-rendered pictures: no new file entries now)
     rows = []
     for cond, node in pairs:
         f = disp_file(ast.unparse(node), depth + 1)
-        if f is None or f[0] == 'cswitch': return None
+        if f is None: return None             # (a branch that is itself a switch: the player follows the chain)
         try:
             tree = ast.parse(str(cond), mode='eval').body
             out = []; emit_e(tree, out); out.append(E_END)
@@ -549,8 +742,10 @@ def cswitch(pairs, depth):
     if key not in idx: idx[key] = len(sw); sw.append(rows)
     return ('cswitch', idx[key])
 
-def static_eval(cond):
-    """evaluate a condition from --set overrides and default/define literals; None = unknown"""
+def static_eval(cond, runtime=False):
+    """evaluate a condition from --set overrides and default/define literals; None = unknown. runtime: game
+    variables (default / assigned, persistent) count as unknown — they change while the game runs; only --set
+    values and define constants are known (ConditionSwitch pictures decided by the player)"""
     if isinstance(cond, bool): return cond
     try: tree = ast.parse(str(cond), mode='eval').body
     except SyntaxError: return None
@@ -559,6 +754,7 @@ def static_eval(cond):
         if isinstance(n, (ast.Name, ast.Attribute)):
             nm = ast.unparse(n)
             if nm in ('True', 'False', 'None'): return {'True': True, 'False': False, 'None': None}[nm]
+            if runtime and nm not in G.overrides and nm in G.vars: raise KeyError(nm)
             src = G.overrides.get(nm, G.vars.get(nm) or G.defines.get(nm))
             if src is None: raise KeyError(nm)
             return ast.literal_eval(src) if isinstance(src, str) else src
@@ -619,28 +815,39 @@ E_INT, E_VAR, E_STR, E_BIN, E_NOT, E_NEG, E_END, E_RAND, E_CHOICE = 1, 2, 3, 4, 
 # lists / sets / dicts (values of game variables): literal, membership, len, item, in-place edits
 E_LIST, E_DICT, E_IN, E_LEN, E_INDEX, E_APPEND, E_REMOVE, E_CLEAR, E_SETITEM, E_ADD = 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
 E_PLAYING = 19        # renpy.music.is_playing(channel): 0 music, 2 voice (talking mouths in ConditionSwitch pictures)
-BINOPS = {ast.Add: 1, ast.Sub: 2, ast.Mult: 3, ast.Div: 4, ast.FloorDiv: 4, ast.Mod: 5, ast.Eq: 6, ast.NotEq: 7, ast.Lt: 8,
+E_TIME, E_SHUFFLE, E_PICK, E_FLT = 20, 21, 22, 23   # E_FLT bits: a float (type 4); time.time() (whole seconds), random.shuffle(list) in place, random.choice(list)
+# classes and objects (pycompile.py, player pyobj.c): copy, frame local, attributes, calls, isinstance, slices, lazy if-else
+E_COPY, E_LOC, E_GETATTR, E_SETATTR, E_NEW, E_CALL, E_MCALL, E_ISINST, E_HASATTR, E_SLICE, E_CLASS, E_TYPEIS, E_LISTOF, \
+    E_GETATTRD, E_JF, E_JMP = range(24, 40)
+# round 2 (pycompile.py "round 2", player pyobj.c): run-time strings, attributes by name, comprehensions, list builtins
+E_STROF, E_INTOF, E_FLTOF, E_CAT, E_FMT, E_GETATTRN, E_SETATTRN, E_STORE, E_ITER, E_CAPPEND, E_CSET, E_CEND, E_AGG, \
+    E_INFOCUS, E_RUNACT = range(40, 55)
+RANDOM_FN = ('renpy.random.', 'random.')
+BINOPS = {ast.Add: 1, ast.Sub: 2, ast.Mult: 3, ast.Div: 4, ast.FloorDiv: 14, ast.Mod: 5, ast.Eq: 6, ast.NotEq: 7, ast.Lt: 8,
           ast.LtE: 9, ast.Gt: 10, ast.GtE: 11, ast.And: 12, ast.Or: 13, ast.Is: 6, ast.IsNot: 7}
 
 def var_id(name):
     if name not in G.vars: G.vars[name] = None
     return list(G.vars).index(name)
 
-def compile_expr(src):
+def compile_expr(src, extra=None):
     try:
-        tree = ast.parse(src.strip(), mode='eval').body
-        out = []; emit_e(tree, out); out.append(E_END)
+        tree = PY.Py2Names().visit(ast.parse(src.strip(), mode='eval').body)
+        out = []; emit_e(tree, out); out += (extra or []) + [E_END]
     except Exception as e:
         unsup('expression', src); out = [E_INT, 0, E_END]
     i = len(G.exprs); G.exprs.extend(out); return i
 
 def emit_e(n, out):
+    if PY.emit_more(n, out): return
+    if isinstance(n, (ast.Name, ast.Attribute, ast.Call, ast.IfExp)) or (isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Slice)):
+        if PY.emit_obj(n, out): return
     if isinstance(n, ast.Constant):
         v = n.value
         if isinstance(v, bool) or isinstance(v, int): out += [E_INT, int(v)]
         elif v is None: out += [E_INT, 0]
         elif isinstance(v, str): out += [E_STR, G.s(v)]
-        elif isinstance(v, float): out += [E_INT, int(v)]
+        elif isinstance(v, float): out += [E_FLT, fbits(v)]
         else: raise ValueError
     elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ('_', '__', '_p') and len(n.args) == 1:
         emit_e(n.args[0], out)
@@ -650,15 +857,32 @@ def emit_e(n, out):
     elif isinstance(n, ast.Call) and ast.unparse(n.func) in ('renpy.in_rollback', 'renpy.is_skipping', 'renpy.mobile',
                                                             'renpy.android', 'renpy.ios', 'renpy.emscripten') and not n.args:
         out += [E_INT, 0]          # no rollback on the PSP; not a phone / browser
-    elif isinstance(n, ast.Call) and ast.unparse(n.func) == 'renpy.random.randint' and len(n.args) == 2:
+    elif isinstance(n, ast.Call) and ast.unparse(n.func) in ('renpy.random.randint', 'random.randint') and len(n.args) == 2:
         emit_e(n.args[0], out); emit_e(n.args[1], out); out.append(E_RAND)
-    elif isinstance(n, ast.Call) and ast.unparse(n.func) == 'renpy.random.choice' and len(n.args) == 1 and isinstance(n.args[0], (ast.List, ast.Tuple)) and n.args[0].elts:
+    elif isinstance(n, ast.Call) and ast.unparse(n.func) in ('renpy.random.randrange', 'random.randrange') and 1 <= len(n.args) <= 2:
+        if len(n.args) == 1: out += [E_INT, 0]
+        else: emit_e(n.args[0], out)
+        emit_e(n.args[-1], out); out += [E_INT, 1, E_BIN, 2, E_RAND]
+    elif isinstance(n, ast.Call) and ast.unparse(n.func) in ('renpy.random.choice', 'random.choice') and len(n.args) == 1 and isinstance(n.args[0], (ast.List, ast.Tuple)) and n.args[0].elts:
         for e in n.args[0].elts: emit_e(e, out)
         out += [E_CHOICE, len(n.args[0].elts)]
+    elif isinstance(n, ast.Call) and ast.unparse(n.func) in ('renpy.random.choice', 'random.choice') and len(n.args) == 1:
+        emit_e(n.args[0], out); out.append(E_PICK)
+    elif isinstance(n, ast.Call) and ast.unparse(n.func) == 'time.time' and not n.args:
+        out.append(E_TIME)
+    elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ('min', 'max') and len(n.args) >= 2 and not n.keywords:
+        emit_e(n.args[0], out)
+        for a_ in n.args[1:]: emit_e(a_, out); out += [E_BIN, 15 if n.func.id == 'min' else 16]
+    elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == 'abs' and len(n.args) == 1:
+        emit_e(n.args[0], out); emit_e(n.args[0], out); out += [E_NEG, E_BIN, 16]
+    elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ('list', 'tuple', 'int', 'str', 'unicode') and len(n.args) == 1 and not n.keywords:
+        emit_e(n.args[0], out)      # values are already ints / strings / lists (a list is copied when it is assigned)
     elif isinstance(n, ast.Name) and n.id in ('True', 'False', 'None'):
         out += [E_INT, int(n.id == 'True')]
     elif isinstance(n, (ast.Name, ast.Attribute)):
         name = ast.unparse(n)
+        if name in ('_in_replay', '_restart', '_game_menu_screen') or name.startswith('_preferences.'):
+            out += [E_INT, 0]; return            # no replay gallery / restarts on the PSP
         if name.startswith(('renpy.', 'config.', '_')) and name != '_return': raise ValueError
         out += [E_VAR, var_id(name)]
     elif isinstance(n, ast.BinOp) and type(n.op) in BINOPS:
@@ -702,9 +926,18 @@ def emit_e(n, out):
     else:
         raise ValueError
 
+class _NoTr(ast.NodeTransformer):
+    """_('text') / __('text') (translatable strings) -> 'text'"""
+    def visit_Call(self, n):
+        self.generic_visit(n)
+        if isinstance(n.func, ast.Name) and n.func.id in ('_', '__', '_p') and len(n.args) == 1 and not n.keywords: return n.args[0]
+        return n
+def literal(src):
+    return ast.literal_eval(_NoTr().visit(ast.parse(src.strip(), mode='eval')))
+
 def init_value(src):
     try:
-        v = {'set()': [], 'list()': [], 'dict()': {}}.get(src.strip()) if src.strip() in ('set()', 'list()', 'dict()') else ast.literal_eval(src.strip())
+        v = {'set()': [], 'list()': [], 'dict()': {}}.get(src.strip()) if src.strip() in ('set()', 'list()', 'dict()') else literal(src)
         if isinstance(v, (list, tuple, set)) or (isinstance(v, dict) and not v) and src.strip() in ('{}',) or isinstance(v, dict):
             items = list(v.items()) if isinstance(v, dict) else [(x,) for x in (sorted(v, key=str) if isinstance(v, set) else v)]
             flat = []
@@ -712,12 +945,13 @@ def init_value(src):
                 for x in it:
                     if isinstance(x, bool) or isinstance(x, int): flat.append((0, int(x)))
                     elif isinstance(x, str): flat.append((1, G.s(x)))
-                    elif x is None or isinstance(x, float): flat.append((0, int(x or 0)))
+                    elif isinstance(x, float): flat.append((4, fbits(x)))
+                    elif x is None: flat.append((0, 0))
                     else: return None
             G.list_inits.append((3 if isinstance(v, dict) else 2, flat))
             return ('L' if not isinstance(v, dict) else 'D', len(G.list_inits) - 1)
         if isinstance(v, (bool, int)): return ('i', int(v))
-        if isinstance(v, float): return ('i', int(v))
+        if isinstance(v, float): return ('f', fbits(v))
         if isinstance(v, str): return ('s', G.s(v))
         if v is None: return ('i', 0)
     except Exception: pass
@@ -757,6 +991,13 @@ def char_id(name):
     if name in G.charidx: return G.charidx[name]
     src = G.defines.get(name)
     c = dict(name=-1, color=0xffffffff, image=-1, nvl=0)
+    m_ = re.match(r'([A-Za-z_]\w*)\(', src.strip()) if src else None
+    if m_ and m_.group(1) in G.pyclasses and PY.class_idx(m_.group(1)) is not None and PY.CLASSES[m_.group(1)]['char']:
+        src = 'Character(' + src.strip()[len(m_.group(1)) + 1:]     # a game class on Character: its Character arguments
+        G.vars.setdefault(name, None)                                  # ... and an object (its data attributes)
+    elif m_ and m_.group(1) in G.pyclasses:
+        src = PY.speaker_character(m_.group(1), src) or src             # a speaker object (chat systems): name + colour
+        if PY.class_idx(m_.group(1)) is not None: G.vars.setdefault(name, None)
     if src and re.match(r'(Character|DynamicCharacter|ADVCharacter|NVLCharacter)\(', src.strip()):
         try:
             call = ast.parse(src.strip(), mode='eval').body
@@ -910,27 +1151,78 @@ def text_clean(s):
             v = arg.strip()
             try: return ESC + ('q%d;' % int(float(v[1:]) * 100) if v.startswith('*') else 'p%d;' % int(float(v)))
             except ValueError: return ''
+        if t == 'style':                      # {=style}: the named text style's size and colour (one font per text)
+            if close: return ''.join(ESC + c for c in reversed(style_stack.pop() if style_stack else []))
+            closers, o = [], ''
+            props = dict(SCR.style_props(arg.strip()))
+            try:
+                if 'size' in props:
+                    v = int(float(SCR.try_sval(props['size']) or 0))
+                    if v: o += ESC + 'z%d;' % max(40, min(250, int(100 * v / base_size))); closers.append('Z')
+                if 'color' in props:
+                    c = SCR.try_sval(props['color'])
+                    if isinstance(c, str) and c.startswith('#'): o += ESC + 'c%08x;' % hexcolor_rgba(c); closers.append('C')
+            except Exception: pass
+            style_stack.append(closers); return o
         if t == 'space': return ' '
         if t == 'vspace': return '\n'
         if t in ('a', 'plain', 'k', 'font', 'image', 'art', 'alt', 'noalt', 'done', 'clear', 'rt', 'rb', 'shader', 'axis', 'instance', 'feature'):
             if t in ('image', 'font', 'shader', 'rt', 'rb', 'art'): unsup('text tag {%s} (dropped)' % t, s)
             return ''
         unsup('text tag {%s} (custom, plain text)' % t, s); return ''
-    s = TAG.sub(rep, s.replace('{{', '\ue000')).replace('\ue000', '{')
+    style_stack = []
+    s = re.sub(r'\{(/?)=([\w.]+)\}', lambda m: '{/style}' if m.group(1) else '{style=%s}' % m.group(2), s.replace('{{', '\ue000'))
+    s = TAG.sub(rep, s).replace('\ue000', '{')
     # [var] interpolation -> \x01<var index>\x02, expanded by the player at display time; [[ = literal [
-    def interp(m):
-        if m.group(0) == '[[': return '['
-        name = m.group(1).split('!')[0].split(':')[0]
-        if not re.fullmatch(r'[A-Za-z_][\w.]*', name): unsup('text interpolation (complex)', m.group(0)); return m.group(0)
-        return '\x01%d\x02' % var_id(name)
-    s = re.sub(r'\[\[|\[([^\[\]]+)\]', interp, s).replace('%%', '%')
-    return s
+    def interp(body):
+        name = re.sub(r'![a-z]+$', '', body.strip()); name = re.sub(r':[^\]\[]*$', '', name)
+        if re.fullmatch(r'[A-Za-z_][\w.]*', name) and ('.' not in name or name.split('.')[0] in PY.NAMESPACES): return '\x01%d\x02' % var_id(name)
+        before = LOG.get('expression', 0); e = compile_expr(name)        # [list[0]], [a + b]: an expression
+        if LOG.get('expression', 0) != before: return '[' + body + ']'
+        return '\x01e%d\x02' % e
+    o = []; i = 0
+    while i < len(s):                       # [expr] with nested brackets; [[ is a literal [
+        if s.startswith('[[', i): o.append('['); i += 2; continue
+        if s[i] == '[':
+            d = 0; j = i
+            while j < len(s):
+                d += {'[': 1, ']': -1}.get(s[j], 0)
+                if d == 0: break
+                j += 1
+            if j < len(s): o.append(interp(s[i + 1:j])); i = j + 1; continue
+        o.append(s[i]); i += 1
+    return ''.join(o).replace('%%', '%')
 
 # ----------------------------------------------------------------------------------------------- statement compiler
 OP = dict(SAY=1, SHOW=2, SCENE=3, HIDE=4, WITH=5, PLAY=6, STOP=7, PAUSE=8, MENU=9, JUMP=10, CALL=11, RETURN=12, JMPF=13, SET=14, QUEUE=15, NOP=16,
-          MOVIE=17, NVLCLEAR=18, CAMERA=19, INPUT=20)       # opcode 64 is reserved for SCREEN (m3-screens)
+          MOVIE=17, NVLCLEAR=18, CAMERA=19, INPUT=20,
+          JUMPV=21, LEAVE=22, ARET=23, AUTOSAVE=24, EVAL=25, SETL=26, PRET=27, LOG=28, SCALL=29, FRCLR=30)   # AUTOSAVE: renpy.save() -> the last save slot   # pycompile: jump/call to a label named by an expression, leave screen actions       # opcode 64 is reserved for SCREEN (m3-screens)
 
 def emit(*a): G.code.extend(a)
+
+def label_fingerprints():
+    """LFP1: one fingerprint per label (label table order) for saves that survive a rebuild. A label's region is
+    its code up to the next label's start; the fingerprint hashes every statement there (its source text with all
+    nested lines, and its code position relative to the label) plus the region length and the bytecode format.
+    Same fingerprint => same code layout, so a save's word offset inside the label is still the same statement."""
+    starts = sorted(set(G.label_pc.values())); nxt = {}
+    for i, pc in enumerate(starts): nxt[pc] = starts[i + 1] if i + 1 < len(starts) else len(G.code)
+    memo = {}
+    def tree(ln):                                # crc of a line and everything nested under it
+        h = memo.get(id(ln))
+        if h is None:
+            h = zlib.crc32(ln.text.strip().encode())
+            for k in ln.kids: h = zlib.crc32(struct.pack('<I', tree(k)), h)
+            memo[id(ln)] = h
+        return h
+    sp = sorted(G.stmt_pos, key=lambda x: x[0]); pcs = [x[0] for x in sp]; by_start = {}
+    for pc in starts:
+        end = nxt[pc]; h = zlib.crc32(f'{SCRIPT_VERSION}|{end - pc}'.encode())
+        k = bisect.bisect_left(pcs, pc)
+        while k < len(sp) and sp[k][0] < end:
+            h = zlib.crc32(struct.pack('<iI', sp[k][0] - pc, tree(sp[k][1])), h); k += 1
+        by_start[pc] = h or 1                     # 0 = no fingerprint (players treat it as unknown)
+    return [by_start[pc] for pc in G.label_pc.values()]
 def target(label):
     G.fixups.append((len(G.code), label)); G.code.append(-1)
 
@@ -999,7 +1291,7 @@ def call_place(src):
 
 def parse_show(toks):
     """tokens after show/scene -> (tag, attrs, placement-or-None, with-expr, extra)"""
-    words = []; i = 0; at = None; wexpr = None; special = False; layer = 'master'; G.last_anim = []; G.show_as = None
+    words = []; i = 0; at = None; wexpr = None; special = False; layer = 'master'; G.last_anim = []; G.show_as = None; G.show_behind = None
     while i < len(toks) and toks[i][1] not in ('at', 'as', 'behind', 'onlayer', 'zorder', 'with', ':'):
         if toks[i][0] == 's' or toks[i][1] in ('expression', 'image', 'screen'): special = True
         words.append(toks[i][1]); i += 1
@@ -1048,10 +1340,17 @@ def parse_show(toks):
             i += 1
         elif k in ('behind', 'zorder'):
             if k != 'behind': unsup('show ' + k, ' '.join(t[1] for t in toks))
+            elif i < len(toks): G.show_behind = toks[i][1]           # first tag named: drawn below it (player)
             i += 1
             while i < len(toks) and toks[i][1] == ',': i += 2
     return words, at, wexpr, special, layer_z(layer)
 
+def layer_word(lz):
+    """SHOW's layer word: the layer (low 16 bits, signed) + (tag drawn above it + 1) << 16 for `behind tag`"""
+    b = G.__dict__.pop('show_behind', None)
+    return lz + ((tag_id(b) + 1) << 16 if b and b in G.tagidx or (b and any(n[0] == b for n in G.images)) else 0)
+
+DUMP_CODE = os.environ.get('DUMP_CODE')      # debugging: <out>/code.txt maps code addresses to script lines
 def compile_block(lines, ctx):
     i = 0
     while i < len(lines):
@@ -1059,6 +1358,8 @@ def compile_block(lines, ctx):
         t = ln.text; toks = lex(t)
         if not toks: continue
         kw = toks[0][1]
+        if DUMP_CODE: G.__dict__.setdefault('srcmap', []).append((len(G.code), ln.file, ln.no, t[:80]))
+        G.stmt_pos.append((len(G.code), ln))
         G.stmt_total += 1; ok = True
         r = SCR.stmt(kw, toks, t)          # call/show/hide screen (screens.py)
         if r is not None: G.stmt_ok += int(r); continue
@@ -1086,7 +1387,7 @@ def compile_block(lines, ctx):
                     if G.show_as: words = [G.show_as] + words      # show a as b: tag b, variant "a ..." (alias images)
                     tid = tag_id(words[0])
                     pl = -2 - atl_program(at, G.last_anim) if G.last_anim else place_id(at)     # < -1: ATL program
-                    emit(OP['SHOW'], tid, pl, lz, len(words) - 1, *[G.s(w) for w in words[1:]])
+                    emit(OP['SHOW'], tid, pl, layer_word(lz), len(words) - 1, *[G.s(w) for w in words[1:]])
                 if wexpr: emit_with(wexpr)
         elif kw == 'hide':
             words, at, wexpr, special, lz = parse_show(toks[1:])
@@ -1127,8 +1428,9 @@ def compile_block(lines, ctx):
         elif kw == 'call':
             if toks[1][1] in ('expression', 'screen'): unsup('call ' + toks[1][1], t); ok = False
             else:
-                n = toks[1][1]; emit(OP['CALL']); target(ctx['global'] + n if n.startswith('.') else n)
-                if len(toks) > 2 and toks[2][1] == '(': unsup('call with arguments', t)
+                n = toks[1][1]; full = ctx['global'] + n if n.startswith('.') else n
+                if len(toks) > 2 and toks[2][1] == '(' and not call_args(full, t): ok = False
+                emit(OP['CALL']); target(full)
         elif kw == 'return':
             emit(OP['RETURN'])
         elif kw == 'if':
@@ -1155,10 +1457,9 @@ def compile_block(lines, ctx):
                 G.label_pc.setdefault(nm, len(G.code))
             compile_menu(ln, ctx)
         elif kw == '$':
-            ok = compile_python(t[1:].strip())
+            ok = PY.python_line(t[1:].strip())
         elif kw == 'python':
-            for k in walk(ln.kids):
-                if not compile_python(k.text, quiet=True): unsup('python block line', k.text)
+            ok = PY.python_block(ln, ctx)
         elif kw == 'camera':
             rest = toks[1:]
             if rest and rest[0][0] == 'w' and rest[0][1] not in ('at', ':'):
@@ -1184,6 +1485,30 @@ def compile_block(lines, ctx):
         else:
             unsup('statement ' + kw, t); ok = False
         if ok: G.stmt_ok += 1
+
+def call_args(label, t):
+    """call label(args): the label's parameters are set (as store variables) before the call"""
+    m = re.match(r'call\s+[\w.]+\s*(\(.*\))', t)
+    pa = getattr(G, 'label_params', {}).get(label.split('.')[-1]) or getattr(G, 'label_params', {}).get(label)
+    if not m or pa is None: unsup('call with arguments', t); return False
+    depth = 0
+    for i, ch in enumerate(m.group(1)):            # the argument list ends at its closing parenthesis (then from ...)
+        depth += ch == '('; depth -= ch == ')'
+        if depth == 0: argsrc = m.group(1)[:i + 1]; break
+    try: call = ast.parse('f' + argsrc, mode='eval').body
+    except SyntaxError: unsup('call with arguments', t); return False
+    names = [a.arg for a in pa.args]; dflt = [None] * (len(names) - len(pa.defaults)) + list(pa.defaults)
+    kw = {k.arg: k.value for k in call.keywords if k.arg}
+    vals = {}
+    for i, nm in enumerate(names):
+        v = call.args[i] if i < len(call.args) else kw.get(nm, dflt[i])
+        if v is not None: vals[nm] = v
+    tmps = []
+    for nm, v in vals.items():                     # all values first (an argument may read another parameter)
+        tv = 'pyc__arg_' + nm; tmps.append((nm, tv))
+        if not compile_python('%s = %s' % (tv, ast.unparse(v)), quiet=True): unsup('call with arguments', t); return False
+    for nm, tv in tmps: compile_python('%s = %s' % (nm, tv), quiet=True)
+    return True
 
 def emit_with(expr):
     tr = transition(expr)
@@ -1213,6 +1538,7 @@ def compile_say(toks, t):
         c = G.chars[cid] if cid >= 0 else {}
         what = text_clean(c.get('what_prefix', '') + what + c.get('what_suffix', ''))
     LAST_SAY.update(c=cid, w=what)
+    G.__dict__.setdefault('say_uses', collections.Counter())[cid] += 1      # the game's main dialogue style (fonts)
     emit(OP['SAY'], cid, G.s(what), len(attrs), *[G.s(a) for a in attrs])
     if rest and rest[0][1] == 'with': emit_with(' '.join(x[1] for x in rest[1:]))
     return True
@@ -1236,6 +1562,7 @@ def compile_menu(ln, ctx):
     if cap:
         before = len(G.code); compile_say(cap, ''); say = G.code[before:]; del G.code[before:]
         cid, sid = say[1], say[2]
+        if cap[0][0] == 'w' and cap[0][1] == 'extend': cid = -3 - cid      # extend: the player re-shows the line said last at run time
     else: cid, sid = -1, -1
     emit(OP['MENU'], cid, sid, len(items)); slots = []
     for text, cond, k in items:
@@ -1274,6 +1601,8 @@ def renpy_call(call, src):
         if fn == 'renpy.show': emit(OP['SHOW'], tag_id(words[0]), -1, 0, len(words) - 1, *[G.s(w) for w in words[1:]])
         else: emit(OP['HIDE'], tag_id(words[0]), 0)
         return True
+    if fn == 'renpy.save':       # the game's own checkpoint saves: the player's last slot (loadable from Load)
+        emit(OP['AUTOSAVE']); return True
     if fn == 'renpy.scene':
         emit(OP['SCENE'], 0); return True
     if fn == 'renpy.say' and len(a) >= 2 and isinstance(a[1], ast.Constant):
@@ -1313,7 +1642,7 @@ def movie_cutscene(call, src):
     emit(OP['MOVIE'], file_id('movie', (n, False, loops != 0)), loops, stopm)
     return True
 
-NOOP_CALLS = {'renpy.notify', 'achievement.grant', 'achievement.sync', 'achievement.progress', 'achievement.register',
+NOOP_CALLS = {'renpy.notify', 'renpy.screenshot', 'achievement.grant', 'achievement.sync', 'achievement.progress', 'achievement.register',
               'renpy.save_persistent', 'renpy.block_rollback', 'renpy.fix_rollback', 'renpy.checkpoint', 'renpy.choice_for_skipping',
               'renpy.vibrate', 'renpy.music.set_volume', 'renpy.free_memory', 'renpy.force_autosave', 'renpy.retain_after_load'}
 def emit_input(var, call):
@@ -1338,12 +1667,18 @@ def compile_python(src, quiet=False):
         unsup('python syntax', src); return False
     ok = True
     for st in tree.body:
+        r = PY.obj_stmt(st, src)                # objects: attributes, method calls, locals of a function body
+        if r is True: continue
+        if r is False:
+            if not quiet: unsup('python expression', src)
+            ok = False; continue
         if isinstance(st, (ast.Assign, ast.AugAssign)) and isinstance(st.targets[0] if isinstance(st, ast.Assign) else st.target, (ast.Name, ast.Attribute)):
             tgt = ast.unparse(st.targets[0] if isinstance(st, ast.Assign) else st.target)
             v0 = st.value if isinstance(st, ast.Assign) else None
             if isinstance(v0, ast.Call) and ast.unparse(v0.func) == 'renpy.input' and not tgt.startswith(('config.', 'renpy.')):
                 emit_input(tgt, v0); continue
-            if tgt.startswith(('config.', 'renpy.', '_', 'gui.', 'style.', 'preferences.')):
+            if tgt.startswith(('preferences.', '_preferences.')): continue      # player settings: the PSP keeps its own
+            if tgt.startswith(('config.', 'renpy.', '_', 'gui.', 'style.')):
                 if not quiet: unsup('python assignment to ' + tgt.split('.')[0], src)
                 ok = False; continue
             try:
@@ -1354,9 +1689,12 @@ def compile_python(src, quiet=False):
                 if not quiet: unsup('python expression', src)
                 ok = False
         elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Call) and ast.unparse(st.value.func) == 'renpy.pause':
-            a = st.value.args
+            a = st.value.args or [k.value for k in st.value.keywords if k.arg == 'delay']
             v = a[0].value if a and isinstance(a[0], ast.Constant) else None
-            emit(OP['PAUSE'], int(v * 1000) if isinstance(v, (int, float)) else -1)
+            if a and v is None and not (isinstance(a[0], ast.Constant)):          # renpy.pause(cup_speed): seconds from an expression
+                before = LOG.get('expression', 0); e = compile_expr(ast.unparse(a[0]))
+                emit(OP['PAUSE'], -2 - e if LOG.get('expression', 0) == before else -1)
+            else: emit(OP['PAUSE'], int(v * 1000) if isinstance(v, (int, float)) else -1)
         elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Call) and isinstance(st.value.func, ast.Attribute) \
                 and st.value.func.attr in ('append', 'add', 'remove', 'discard', 'clear') and isinstance(st.value.func.value, (ast.Name, ast.Attribute)):
             tgt = ast.unparse(st.value.func.value); op = st.value.func.attr
@@ -1402,6 +1740,7 @@ def quant(ch, bits, dith):
     return np.clip(np.floor(ch / 255 * lv + 0.5 + dith), 0, lv).astype(np.uint16)
 
 TILE = int(os.environ.get('TILE', 512))
+ZLEVEL = int(os.environ.get('ZLEVEL', 6))   # texture zlib level: 6 is ~3.5x faster than 9 for ~3% bigger textures
 LONG_SOUND_S = int(os.environ.get('LONG_SOUND_S', 30))
 def write_tex(img, path, extra_scale, crop=True, logical=None, off=(0, 0)):
     """img: RGBA PIL at full logical size (or a part of it: logical = full size, off = where img sits in it)
@@ -1433,7 +1772,7 @@ def write_tex(img, path, extra_scale, crop=True, logical=None, off=(0, 0)):
             tw, th = min(TILE, w - tx), min(TILE, h - ty)
             stride = (tw + 7) & ~7
             buf = np.zeros((th, stride), np.uint16); buf[:, :tw] = px[ty:ty + th, tx:tx + tw]
-            tiles.append((tx, ty, tw, th, stride, zlib.compress(buf.astype('<u2').tobytes(), 9)))
+            tiles.append((tx, ty, tw, th, stride, zlib.compress(buf.astype('<u2').tobytes(), ZLEVEL)))
     hdr = struct.pack('<4sHHHhhHHIH', b'RTX2', fmt, w, h, ox, oy, ow, oh, int(extra_scale * 1000), len(tiles))
     for tx, ty, tw, th, stride, z in tiles: hdr += struct.pack('<HHHHHI', tx, ty, tw, th, stride, len(z))
     path.write_bytes(hdr + b''.join(t[5] for t in tiles))
@@ -1457,12 +1796,22 @@ def ffprobe(path):
                 dur=float(j.get('format', {}).get('duration', 0) or 0), audio=any(x.get('codec_type') == 'audio' for x in j['streams']))
 
 def new_tex_entry(im, out, extra=1.0):
-    """an extra texture file entry (movie still, animation frame); im is RGBA at (logical size / extra)"""
+    """an extra texture file entry (movie still, animation frame); im is RGBA at (logical size / extra). The id is
+    given now; the texture is written by flush_tex (several threads)."""
     fid = len(G.files); f = dict(kind='file', src=None, id=fid); G.files.append(f)
-    name = 'img/%04d.tex' % fid
-    f.update(write_tex(im, out / name, extra)); f['path'] = name
-    for k in ('ow', 'oh', 'ox', 'oy'): f[k] = int(round(f[k] * extra))
+    G.__dict__.setdefault('tex_queue', []).append((f, im, extra, out))
     return fid
+
+def flush_tex(jobs):
+    def one(job):
+        f, im, extra, out = job
+        name = 'img/%04d.tex' % f['id']
+        r = write_tex(im, out / name, extra)
+        for k in ('ow', 'oh', 'ox', 'oy'): r[k] = int(round(r[k] * extra))
+        f.update(r); f['path'] = name
+    q = G.__dict__.get('tex_queue', []); G.tex_queue = []
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(jobs) as ex: list(ex.map(one, q))
 
 # ---- image ATL blocks (image x: ...) rendered at convert time: contains -> one composite, displayable/pause
 # sequences (+ repeat) -> a frame loop (the 'anim' movie kind), static zoom baked into the picture. Animated
@@ -1612,11 +1961,30 @@ def _place(im, k, pos, GW, GH):
     if r <= l or b <= t: return Image.new('RGBA', (1, 1)), (GW, GH), (0, 0)
     return part.crop((l, t, r, b)), (GW, GH), (round(x0) + l, round(y0) + t)
 
-def atlimg_assets(f, out, sc, stats):
-    """f: an 'atlimg' file entry (src = index into G.atlimg). One picture -> a texture; several timed pictures -> a
-    frame loop ('anim'). Static zoom is baked in; an own position (xalign ...) makes it a screen-sized picture."""
-    global G_SC
-    G_SC = sc
+def atlimg_assets(f, out, sc, stats, res=None):
+    """f: an 'atlimg' file entry: atl_compute's result (res, computed on a worker thread) applied to it."""
+    res = res or atl_compute(f, out, sc)
+    if res[0] == 'none':
+        f['kind'] = 'solid'; f['src'] = 0; f.update(w=0, h=0, ox=0, oy=0, ow=1, oh=1, path=''); return None
+    if res[0] == 'still':
+        f.update(res[1]); f['path'] = res[2]; f['kind'] = 'file'
+        stats['atl_still'] += 1; stats['img_out'] += res[1]['bytes']
+        return None
+    _, placed, LW, LH, ms, loop = res
+    first = len(G.files)
+    for pic, logical, off in placed:
+        cv = Image.new('RGBA', (LW, LH)); cv.alpha_composite(pic, (min(off[0], LW - 1), min(off[1], LH - 1)))
+        new_tex_entry(cv, out)
+    f.update(kind='anim', path='', w=0, h=0, ox=0, oy=0, ow=LW, oh=LH, fmt=0)
+    G.movies.append(dict(fid=f['id'], kind=6, flags=int(loop), first=first, n=len(placed), ticks=int(round(ms * 90)), audio=-1))
+    stats['atl_anim'] += 1
+    return None
+
+def atl_compute(f, out, sc):
+    """the slow part of an image ATL block (rendering, texture writing): no Game state changed, thread-safe.
+    -> ('none',) | ('still', write_tex result, path) | ('anim', placed pictures, LW, LH, ms, loop).
+    One picture -> a texture; several timed pictures -> a frame loop. Static zoom is baked in; an own position
+    (xalign ...) makes it a screen-sized picture."""
     kids = G.atlimg[f['src']]
     props = {}
     for k in kids:
@@ -1630,7 +1998,7 @@ def atlimg_assets(f, out, sc, stats):
     _, GW, GH, _, _ = geom()
     if not frames:
         unsup('image ATL block (nothing to draw)', ' / '.join(k.text for k in kids[:3]))
-        f['kind'] = 'solid'; f['src'] = 0; f.update(w=0, h=0, ox=0, oy=0, ow=1, oh=1, path=''); return None
+        return ('none',)
     k = sc * props.get('zoom', 1.0); pos = _atl_pos(props)
     if len(frames) == 1 or not any(ms for _, ms in frames):
         pic, logical, off = _place(frames[0][0], k, pos, GW, GH)
@@ -1640,9 +2008,8 @@ def atlimg_assets(f, out, sc, stats):
             a = a * k / logical[0] if a > 1 else a; b = b * k / logical[1] if b > 1 else b
             logical = (max(1, round(2 * a * logical[0])), max(1, round(b * logical[1])))
         name = 'img/%04d.tex' % f['id']
-        f.update(write_tex(pic, out / name, 1.0, logical=logical, off=off)); f['path'] = name; f['kind'] = 'file'
-        stats['atl_still'] += 1; stats['img_out'] += (out / name).stat().st_size
-        return None
+        r = write_tex(pic, out / name, 1.0, logical=logical, off=off); r['bytes'] = (out / name).stat().st_size
+        return ('still', r, name)
     ms = collections.Counter(m for _, m in frames if m).most_common(1)[0][0]
     seq = []
     for im, d in frames:           # uneven pauses: a picture repeats for its share of the common frame time
@@ -1654,24 +2021,71 @@ def atlimg_assets(f, out, sc, stats):
         unsup('image ATL frame loop too large (first picture used)', kids[0].text)
         pic, logical, off = placed[0]
         name = 'img/%04d.tex' % f['id']
-        f.update(write_tex(pic, out / name, 1.0, logical=logical, off=off)); f['path'] = name; f['kind'] = 'file'; return None
-    first = len(G.files)
-    for pic, logical, off in placed:
-        cv = Image.new('RGBA', (LW, LH)); cv.alpha_composite(pic, (min(off[0], LW - 1), min(off[1], LH - 1)))
-        new_tex_entry(cv, out)
-    f.update(kind='anim', path='', w=0, h=0, ox=0, oy=0, ow=LW, oh=LH, fmt=0)
-    G.movies.append(dict(fid=f['id'], kind=6, flags=int(loop), first=first, n=len(seq), ticks=int(round(ms * 90)), audio=-1))
-    stats['atl_anim'] += 1
-    return None
+        r = write_tex(pic, out / name, 1.0, logical=logical, off=off); r['bytes'] = (out / name).stat().st_size
+        return ('still', r, name)
+    return ('anim', placed, LW, LH, ms, loop)
 
 G_SC = 1.0
 
-def movie_assets(f, out, sc, stats, audio_jobs):
-    """f: a 'movie' file entry, src = (vfs name, side_mask, loop). Opaque movies -> PSMF (sceMpeg) + poster still
-    + PCM/MP3 audio; side_mask movies -> a frame loop when it fits ANIM_KB, else a still. Returns the still image
-    (PIL RGBA) when the entry should become a plain still texture, None when handled."""
-    mv, side, loop = f['src']
-    tmp = out / 'img' / ('mov%04d' % f['id']); tmp.write_bytes(VFSI.read(mv))
+# ---- per-asset cache (RENPY_ASSET_CACHE=<dir>): converted pictures / sounds / movies keyed by the source file's
+# identity (archive or file, size, mtime, member offset+length) + the conversion parameters + the source of the
+# code that converts that kind of asset. A rebuild after a converter update or a re-import redoes only what changed.
+ACACHE = os.environ.get('RENPY_ASSET_CACHE') or None
+ASSET_MIN_FREE_MB = int(os.environ.get('RENPY_ASSET_CACHE_MIN_FREE_MB', 5120))
+_KEYSRC = {}
+def _code_hash(kind):
+    if kind not in _KEYSRC:
+        import inspect, hashlib
+        fns = {'img': (write_tex, quant, bayer), 'aud': (), 'mov': (movie_compute, psmf.encode)}[kind]
+        _KEYSRC[kind] = hashlib.sha1(''.join(inspect.getsource(f) for f in fns).encode()).hexdigest()
+    return _KEYSRC[kind]
+
+def acache_key(kind, name, params):
+    if not ACACHE or name is None: return None
+    import hashlib
+    ident = VFSI.ident(name)
+    if ident is None: return None
+    return hashlib.sha1(repr((kind, _code_hash(kind), ident, params)).encode()).hexdigest()
+
+def acache_get(key):
+    """-> (meta dict, dir Path) or None"""
+    if not key: return None
+    d = pathlib.Path(ACACHE) / key[:2] / key
+    try:
+        import json
+        meta = json.loads((d / 'meta.json').read_text())
+        os.utime(d)                    # recently used (pruning keeps the newest)
+        return meta, d
+    except (OSError, ValueError):
+        return None
+
+def acache_put(key, meta, files):
+    """files: {name: bytes}; written to a temp dir, then renamed (a half entry never counts)"""
+    if not key: return
+    import json, uuid
+    d = pathlib.Path(ACACHE) / key[:2] / key
+    if d.exists(): return
+    try:                           # never fill the disk: no new entries under ASSET_MIN_FREE_MB free
+        if shutil.disk_usage(ACACHE if os.path.isdir(ACACHE) else os.path.dirname(ACACHE) or '.').free < ASSET_MIN_FREE_MB << 20: return
+    except OSError:
+        return
+    tmp = d.parent / ('.tmp-' + uuid.uuid4().hex[:8])
+    try:
+        tmp.mkdir(parents=True)
+        for n, b in files.items(): (tmp / n).write_bytes(b)
+        (tmp / 'meta.json').write_text(json.dumps(meta))
+        os.replace(tmp, d)
+    except OSError:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+def _png(im):
+    b = io.BytesIO(); im.save(b, 'PNG', compress_level=1); return b.getvalue()
+
+def movie_compute(mv, side, sc, fid, out):
+    """the slow part of a movie (ffmpeg): no Game state touched, safe on worker threads. ->
+    {'kind': 'fail'} | {'kind': 'still', 'im'} | {'kind': 'video', 'pm', 'w', 'h', 'lw', 'lh', 'still', 'frames', 'ticks',
+    'audio'} | {'kind': 'anim', 'frames': [PIL], 'extra', 'lw', 'lh', 'fps', 'cost'}"""
+    tmp = out / 'img' / ('mov%04d' % fid); tmp.write_bytes(VFSI.read(mv))
     try:
         pr = ffprobe(tmp); frame = None
         for ss in ('1.0', '0'):
@@ -1679,14 +2093,13 @@ def movie_assets(f, out, sc, stats, audio_jobs):
                                capture_output=True, stdin=subprocess.DEVNULL)
             if r.returncode == 0 and r.stdout: frame = r.stdout; break
         if not frame or not pr:
-            unsup('movie frame extraction failed', mv); f['kind'] = 'solid'; f['src'] = 0; f.update(w=0, h=0, ox=0, oy=0, ow=geom()[1], oh=geom()[2], path=''); return None
+            unsup('movie frame extraction failed', mv); return {'kind': 'fail'}
         im = Image.open(io.BytesIO(frame)).convert('RGB')
         if side:
             w2 = im.width // 2
             im2 = im.crop((0, 0, w2, im.height)).convert('RGBA'); im2.putalpha(im.crop((w2, 0, w2 * 2, im.height)).convert('L')); im = im2
         im = im.convert('RGBA')
-        stats['movies'] += 1
-        if not MOVIES: f['kind'] = 'file'; return im
+        if not MOVIES: return {'kind': 'still', 'im': im}
         lw, lh = max(1, round(im.width * sc)), max(1, round(im.height * sc))
         if not side:
             if lw > SW or lh > SH:                       # never larger than the screen
@@ -1697,16 +2110,9 @@ def movie_assets(f, out, sc, stats, audio_jobs):
             try:
                 pm, frames, ticks = psmf.encode(['-i', str(tmp)], vw, vh, fps, kbps)
             except Exception as e:
-                unsup('movie encode failed (still used)', f'{mv}: {e}'); f['kind'] = 'file'; return im
-            name = 'vid/%04d.pmf' % f['id']; (out / 'vid').mkdir(exist_ok=True); (out / name).write_bytes(pm)
-            still = new_tex_entry(im.resize((lw, lh), Image.LANCZOS), out)
-            aud = -1
-            if pr['audio']:
-                aud = len(G.files); G.files.append(dict(kind='mp3' if f['id'] in G.movie_music else 'pcm', src=mv, id=aud)); audio_jobs.append(G.files[-1])
-            f.update(kind='movie', path=name, w=vw, h=vh, ox=0, oy=0, ow=lw, oh=lh, fmt=0)
-            G.movies.append(dict(fid=f['id'], kind=5, flags=int(loop) | (2 if aud >= 0 else 0), first=still, n=frames, ticks=ticks, audio=aud))
-            stats['movies_video'] += 1; stats['video_bytes'] += len(pm)
-            return None
+                unsup('movie encode failed (still used)', f'{mv}: {e}'); return {'kind': 'still', 'im': im}
+            return {'kind': 'video', 'pm': pm, 'w': vw, 'h': vh, 'lw': lw, 'lh': lh, 'still': im.resize((lw, lh), Image.LANCZOS),
+                    'frames': frames, 'ticks': ticks, 'audio': bool(pr['audio'])}
         # side_mask: colour = left half, alpha = right half -> RGBA frames at PSP scale
         for extra, fps in ((1.0, min(pr['fps'], 12.0)), (2.0, min(pr['fps'], 8.0))):
             W, H = max(1, round(lw / extra)), max(1, round(lh / extra))
@@ -1722,44 +2128,132 @@ def movie_assets(f, out, sc, stats, audio_jobs):
                 ys, xs = np.nonzero(a > 0)
                 if len(xs): cost += ((xs.max() - xs.min() + 8) & ~7) * (ys.max() - ys.min() + 1) * 2
             if cost <= ANIM_KB * 1024:
-                first = len(G.files)
-                for k in range(n): new_tex_entry(Image.fromarray(fr[k], 'RGBA'), out, extra)
-                f.update(kind='anim', path='', w=0, h=0, ox=0, oy=0, ow=lw, oh=lh, fmt=0)
-                G.movies.append(dict(fid=f['id'], kind=6, flags=int(loop), first=first, n=n, ticks=int(round(90000 / fps)), audio=-1))
-                stats['movies_anim'] += 1; stats['anim_kb'] += cost // 1024
-                return None
+                return {'kind': 'anim', 'frames': [Image.fromarray(fr[k], 'RGBA') for k in range(n)], 'extra': extra,
+                        'lw': lw, 'lh': lh, 'fps': fps, 'cost': cost}
         unsup('side_mask movie too large for a frame loop (still used)', mv)
-        f['kind'] = 'file'; return im
+        return {'kind': 'still', 'im': im}
     finally:
         tmp.unlink(missing_ok=True)
+
+def movie_cached(f, sc, out):
+    """movie_compute through the asset cache"""
+    mv, side, loop = f['src']
+    key = acache_key('mov', mv, (side, sc, MOVIES, MOVIE_KBPS, ANIM_KB, ANIM_FRAMES, SW, SH))
+    hit = acache_get(key)
+    if hit:
+        m, d = hit
+        res = dict(m)
+        try:
+            if m['kind'] == 'still': res['im'] = Image.open(d / 'still.png').convert('RGBA')
+            elif m['kind'] == 'video':
+                res['pm'] = (d / 'video.pmf').read_bytes(); res['still'] = Image.open(d / 'still.png').convert('RGBA')
+            elif m['kind'] == 'anim':
+                res['frames'] = [Image.open(d / ('f%03d.png' % k)).convert('RGBA') for k in range(m['n'])]
+            return res
+        except (OSError, KeyError, ValueError):
+            pass                        # removed meanwhile / incomplete: converted again
+    res = movie_compute(mv, side, sc, f['id'], out)
+    meta = {k: (v.item() if isinstance(v, np.generic) else v) for k, v in res.items()
+            if isinstance(v, (int, float, str, bool, np.integer, np.floating))}
+    files = {}
+    if res['kind'] == 'still': files['still.png'] = _png(res['im'])
+    elif res['kind'] == 'video': files['video.pmf'] = res['pm']; files['still.png'] = _png(res['still'])
+    elif res['kind'] == 'anim':
+        meta['n'] = len(res['frames'])
+        for k, im in enumerate(res['frames']): files['f%03d.png' % k] = _png(im)
+    acache_put(key, meta, files)
+    return res
+
+def movie_apply(f, res, out, stats, audio_jobs):
+    """bookkeeping of a computed movie (Game state, file ids: in order, one thread). Returns the still image when
+    the entry becomes a plain texture, None when handled."""
+    mv, side, loop = f['src']
+    if res['kind'] == 'fail':
+        f['kind'] = 'solid'; f['src'] = 0; f.update(w=0, h=0, ox=0, oy=0, ow=geom()[1], oh=geom()[2], path=''); return None
+    stats['movies'] += 1
+    if res['kind'] == 'still': f['kind'] = 'file'; return res['im']
+    if res['kind'] == 'video':
+        name = 'vid/%04d.pmf' % f['id']; (out / 'vid').mkdir(exist_ok=True); (out / name).write_bytes(res['pm'])
+        still = new_tex_entry(res['still'], out)
+        aud = -1
+        if res['audio']:
+            aud = len(G.files); G.files.append(dict(kind='mp3' if f['id'] in G.movie_music else 'pcm', src=mv, id=aud)); audio_jobs.append(G.files[-1])
+        f.update(kind='movie', path=name, w=res['w'], h=res['h'], ox=0, oy=0, ow=res['lw'], oh=res['lh'], fmt=0)
+        G.movies.append(dict(fid=f['id'], kind=5, flags=int(loop) | (2 if aud >= 0 else 0), first=still, n=res['frames'], ticks=res['ticks'], audio=aud))
+        stats['movies_video'] += 1; stats['video_bytes'] += len(res['pm'])
+        return None
+    first = len(G.files)
+    for im in res['frames']: new_tex_entry(im, out, res['extra'])
+    f.update(kind='anim', path='', w=0, h=0, ox=0, oy=0, ow=res['lw'], oh=res['lh'], fmt=0)
+    G.movies.append(dict(fid=f['id'], kind=6, flags=int(loop), first=first, n=len(res['frames']), ticks=int(round(90000 / res['fps'])), audio=-1))
+    stats['movies_anim'] += 1; stats['anim_kb'] += int(res.get('cost', 0)) // 1024
+    return None
+
+AUDIO_ARGS = {   # ffmpeg output arguments per sound kind (part of the asset cache key)
+    # LAME's quality/speed setting: voice at 7 (twice as fast as the default, same size, fine for 48 kbps speech),
+    # music at 5
+    'voice': ['-vn', '-map_metadata', '-1', '-ar', '44100', '-ac', '1', '-b:a', '48k', '-compression_level', '7', '-id3v2_version', '0'],
+    'mp3': ['-vn', '-map_metadata', '-1', '-ar', '44100', '-ac', '2', '-b:a', '64k', '-compression_level', '5', '-id3v2_version', '0'],
+    'pcm': ['-vn', '-ar', '22050', '-ac', '1', '-f', 's16le'],
+}
+def ncpu(): return max(1, os.cpu_count() or 2)
 
 def convert_assets(out):
     (out / 'img').mkdir(parents=True, exist_ok=True); (out / 'aud').mkdir(exist_ok=True)
     sc, GW, GH, _, _ = geom(); audio_jobs = []; img_jobs = []; G.assets_phase = True
     stats = collections.Counter()
+    import concurrent.futures, threading
+    jobs = int(os.environ.get('JOBS', min(8, ncpu())))
+    # movies: the ffmpeg work on several threads (each ffmpeg uses a few hundred MB at most: half the cores)
+    movs = [f for f in G.files if f['kind'] == 'movie']
+    with concurrent.futures.ThreadPoolExecutor(max(1, min(jobs, ncpu() // 2 or 1))) as ex:
+        mres = dict(zip([f['id'] for f in movs], ex.map(lambda f: movie_cached(f, sc, out), movs)))
+    phase('movies')
+    global G_SC
+    G_SC = sc
+    atls = [f for f in G.files if f['kind'] == 'atlimg']
+    with concurrent.futures.ThreadPoolExecutor(jobs) as ex:
+        ares = dict(zip([f['id'] for f in atls], ex.map(lambda f: atl_compute(f, out, sc), atls)))
+    phase('atl')
     for f in list(G.files):
         if f['kind'] == 'solid':
             f.update(w=0, h=0, ox=0, oy=0, ow=GW, oh=GH, path=''); continue
         if f['kind'] == 'movie':      # hardware video (PSMF) / frame loop (side_mask) / still frame
-            im = movie_assets(f, out, sc, stats, audio_jobs)
+            im = movie_apply(f, mres[f['id']], out, stats, audio_jobs)
             if im is None: continue
             data = b''
         elif f['kind'] == 'cswitch':
             f.update(w=0, h=0, ox=0, oy=0, ow=0, oh=0, path=''); continue
+        elif f['kind'] == 'dyntext':        # drawn by the player from its font: template, size, colour, anchor
+            sid, px10, rgba, ax, ay = f['src']
+            f.update(w=px10, h=0, ox=ax, oy=ay, ow=0, oh=0, path=G.strings[sid], fmt=0, color=rgba); continue
         elif f['kind'] == 'atlimg':
-            im = atlimg_assets(f, out, sc, stats)
-            if im is None: continue
-            data = b''
+            atlimg_assets(f, out, sc, stats, ares[f['id']]); continue
         elif f['kind'] in ('mp3', 'pcm', 'voice'):
             audio_jobs.append(f); continue
         else:
             data = None; im = None
         if f['kind'] == 'file': img_jobs.append((f, data, im))
-    import threading
+    flush_tex(jobs)
+    phase('bookkeeping+frames')
     lock = threading.Lock(); bench = {'done': False}
     def conv_img(job):
         # pictures are independent: several threads (PIL resize, numpy and zlib release the GIL)
         f, data, im = job
+        name = 'img/%04d.tex' % f['id']
+        crop = f['src'] not in G.nocrop
+        key = acache_key('img', f['src'], (sc, crop, TILE, ZLEVEL, 'lanczos', 2048)) if im is None and data is None else None
+        hit = acache_get(key)
+        if hit:
+            try: shutil.copyfile(hit[1] / 'tex', out / name)
+            except OSError: hit = None          # removed meanwhile (cache cleared): convert it again
+        if hit:
+            r, d = hit
+            with lock:
+                stats['img_in'] += r.pop('src_bytes', 0)
+                f.update(r); f['path'] = name; stats['tiled'] += f['tiles'] > 1; stats['img_out'] += (out / name).stat().st_size
+                stats['img_cached'] += 1
+            return
         if data is None and im is None: data = VFSI.read(f['src'])
         data = data or b''
         if f['kind'] == 'file':
@@ -1770,51 +2264,64 @@ def convert_assets(out):
             if max(nw, nh) > 2048:      # tiled above 512; beyond 2048 px store smaller and draw scaled up
                 extra = max(nw, nh) / 2048; nw, nh = round(nw / extra), round(nh / extra)
             im = im.resize((nw, nh), Image.LANCZOS)
-            name = 'img/%04d.tex' % f['id']
-            r = write_tex(im, out / name, extra, crop=f['src'] not in G.nocrop)
+            r = write_tex(im, out / name, extra, crop=crop)
             r['ow'], r['oh'] = int(round(r['ow'] * extra)), int(round(r['oh'] * extra))
             r['ox'], r['oy'] = int(round(r['ox'] * extra)), int(round(r['oy'] * extra))
             size = (out / name).stat().st_size
+            if key: acache_put(key, dict(r, src_bytes=len(data)), {'tex': (out / name).read_bytes()})
             with lock:
                 f.update(r); f['path'] = name
                 stats['tiled'] += f['tiles'] > 1
                 stats['img_in'] += len(data); stats['img_out'] += size
                 if not bench['done'] and f['fmt'] == 0 and f['w'] >= 400:   # PNG copy of one background for the load benchmark
                     bench['done'] = True; im.convert('RGB').save(out / 'img/bench.png'); (out / 'img/bench.txt').write_text(name)
-    import concurrent.futures
-    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get('JOBS', min(8, os.cpu_count() or 2)))) as ex:
+    with concurrent.futures.ThreadPoolExecutor(jobs) as ex:
         list(ex.map(conv_img, img_jobs))
+    phase('images')
     def conv_audio(f):
+        ext = 'pcm' if f['kind'] == 'pcm' else 'mp3'
+        name = 'aud/%04d.%s' % (f['id'], ext)
+        key = acache_key('aud', f['src'], (f['kind'], AUDIO_ARGS[f['kind']], LONG_SOUND_S, 'aud-v2'))
+        hit = acache_get(key)
+        if hit:
+            try: shutil.copyfile(hit[1] / 'out', out / name)
+            except OSError: hit = None
+        if hit:
+            m, d = hit
+            f['fmt'] = m['fmt']
+            if m.get('cut'): f['cut'] = 1
+            f.update(path=name, w=0, h=0, ox=0, oy=0, ow=0, oh=0)
+            return m['in'], (out / name).stat().st_size, 1
+        t0 = time.time()
         data = VFSI.read(f['src'])
+        # the sound goes to ffmpeg through a pipe (no temp copy on disk); movies' sound tracks need a seekable file
+        piped = not str(f['src']).lower().endswith(('.webm', '.ogv', '.mp4', '.mkv', '.avi', '.mpg', '.mpeg', '.m2v', '.m4a'))
         tmp = out / 'aud' / ('src%04d' % f['id'])
-        tmp.write_bytes(data)
-        if f['kind'] == 'voice':
-            name = 'aud/%04d.mp3' % f['id']
-            cmd = ['ffmpeg', '-v', 'error', '-y', '-i', str(tmp), '-vn', '-map_metadata', '-1', '-ar', '44100', '-ac', '1', '-b:a', '48k', '-id3v2_version', '0', str(out / name)]
-        elif f['kind'] == 'mp3':
-            name = 'aud/%04d.mp3' % f['id']
-            cmd = ['ffmpeg', '-v', 'error', '-y', '-i', str(tmp), '-vn', '-map_metadata', '-1', '-ar', '44100', '-ac', '2', '-b:a', '64k', '-id3v2_version', '0', str(out / name)]
-        else:
-            name = 'aud/%04d.pcm' % f['id']
-            cmd = ['ffmpeg', '-v', 'error', '-y', '-i', str(tmp), '-vn', '-ar', '22050', '-ac', '1', '-f', 's16le', str(out / name)]
-        subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
+        if not piped: tmp.write_bytes(data)
+        cmd = ['ffmpeg', '-v', 'error', '-y', '-i', '-' if piped else str(tmp)] + AUDIO_ARGS[f['kind']] + [str(out / name)]
+        subprocess.run(cmd, check=True, input=data if piped else None, stdin=None if piped else subprocess.DEVNULL)
         f['fmt'] = 0
         if f['kind'] == 'pcm' and (out / name).stat().st_size > 22050 * 2 * 15:   # long sound (ambience loops): 11 kHz
-            cmd[cmd.index('22050')] = '11025'; subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL); f['fmt'] = 1
             x = np.fromfile(out / name, '<i2').astype(np.float32)
+            x = (x[:len(x) // 2 * 2].reshape(-1, 2).mean(axis=1))        # 22.05 -> 11.025 kHz (pair average)
+            f['fmt'] = 1
             N, F = 11025 * LONG_SOUND_S, 11025
             if len(x) > N + F:        # RAM: keep LONG_SOUND_S seconds; the cut is cross-faded so it still loops cleanly
                 y = x[:N].copy(); r = np.linspace(0, 1, F, dtype=np.float32)
                 y[:F] = y[:F] * r + x[N:N + F] * (1 - r)
-                y.clip(-32768, 32767).astype('<i2').tofile(out / name); f['cut'] = 1
-        tmp.unlink()
+                x = y; f['cut'] = 1
+            x.clip(-32768, 32767).astype('<i2').tofile(out / name)
+        if not piped: tmp.unlink()
         f.update(path=name, w=0, h=0, ox=0, oy=0, ow=0, oh=0)
-        return len(data), (out / name).stat().st_size
-    import concurrent.futures
-    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get('JOBS', 4))) as ex:
-        for a_in, a_out in ex.map(conv_audio, audio_jobs):
-            stats['aud_in'] += a_in; stats['aud_out'] += a_out
+        if key: acache_put(key, {'fmt': f['fmt'], 'cut': f.get('cut', 0), 'in': len(data)}, {'out': (out / name).read_bytes()})
+        with lock: AUD_T[f['kind']] += time.time() - t0; AUD_T[f['kind'] + '_n'] += 1; AUD_T[f['kind'] + '_mb'] += len(data) / 1e6
+        return len(data), (out / name).stat().st_size, 0
+    # ffmpeg processes: one per core (sound files are small; RAM stays low)
+    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get('AUDIO_JOBS', ncpu()))) as ex:
+        for a_in, a_out, cached in ex.map(conv_audio, audio_jobs):
+            stats['aud_in'] += a_in; stats['aud_out'] += a_out; stats['aud_cached'] += cached
     stats['sounds_cut'] = sum(1 for f in audio_jobs if f.get('cut'))
+    phase('audio')
     return stats
 
 def font_glyphs(chars, ttf, size):
@@ -1840,6 +2347,27 @@ def build_font(out, fonts):
         key = (hash(f[0]) if f[0] else None, f[1])
         if key not in [u[0] for u in uniq]: uniq.append((key, f))
         fmap.append([u[0] for u in uniq].index(key))
+    # at most 12 atlas entries (the player's limit): merge the nearest sizes, same font first; the four base fonts
+    # (dialogue, names, menus, choices) are kept; Text size variants go first
+    variant = {fmap[j] for i, (a, b) in getattr(G, 'font_vars', {}).items() for j in (a, b) if j < len(fmap)}
+    base = {fmap[i] for i in range(min(4, len(fmap)))}
+    for i in getattr(G, 'font_keep', []):
+        if len(base) >= 8: break
+        if 0 <= i < len(fmap): base.add(fmap[i])
+    while len(uniq) > 12:
+        best = None
+        for d in range(len(uniq)):
+            if d in base: continue
+            for k in range(len(uniq)):
+                if k == d: continue
+                dp = uniq[k][0][1] - uniq[d][0][1]       # growing a text costs more than shrinking it
+                cost = (abs(dp) * (3 if dp > 0 else 2)) + (0 if uniq[d][0][0] == uniq[k][0][0] else 4) - (2 if d in variant else 0)
+                if best is None or cost < best[0]: best = (cost, d, k)
+        _, d, k = best
+        unsup('more than 12 font sizes (nearest merged)', f'{uniq[d][0][1]} px -> {uniq[k][0][1]} px')
+        fmap = [k if m == d else m for m in fmap]
+        uniq.pop(d); fmap = [m - 1 if m > d else m for m in fmap]
+        base = {m - 1 if m > d else m for m in base}; variant = {m - 1 if m > d else m for m in variant if m != d}
     sets = [font_glyphs(chars, f[0], f[1]) for _, f in uniq]
     W = 512; x = y = rowh = 0; placed = []
     for gl, asc, desc in sets:
@@ -1872,7 +2400,7 @@ def decompile_all(vfs, work):
     srcs = {}
     for n in vfs.names():
         low = n.lower()
-        if low.startswith(('tl/', 'renpy/', 'cache/')) or '/tl/' in low: continue
+        if low.startswith(('tl/', 'renpy/', 'cache/')) or '/tl/' in low or '/renpy/common/' in low: continue   # (a folder above game/: the engine's own scripts)
         if low.endswith('.rpyc'):
             p = work / n; p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(vfs.read(n))
             ctx = unrpyc.Context()
@@ -1882,7 +2410,7 @@ def decompile_all(vfs, work):
             except Exception as e:
                 unsup('unrpyc failed', f'{n}: {e}')
     for n in vfs.names():       # .rpy only where no .rpyc was shipped
-        if n.lower().endswith('.rpy') and n not in srcs and not n.lower().startswith(('tl/', 'renpy/')):
+        if n.lower().endswith('.rpy') and n not in srcs and not n.lower().startswith(('tl/', 'renpy/')) and '/renpy/common/' not in n.lower():
             srcs[n] = vfs.read(n).decode('utf-8-sig', 'replace')
     return srcs
 
@@ -1944,11 +2472,83 @@ def gui_val(k, depth=0):
     except Exception: return None
 
 def font_index(ttf, px):
-    """index of (ttf, px) in G.font_specs (fonts baked into font.bin), adding it (max 8)"""
+    """index of (ttf, px) in G.font_specs; px = the game's size at PSP scale (unboosted, may be fractional).
+    resolve_font_sizes() turns these into the baked sizes; build_font merges them into at most 12 atlas entries"""
+    px = round(float(px), 2)
     for i, (t, p) in enumerate(G.font_specs):
         if t == ttf and p == px: return i
-    if len(G.font_specs) >= 12: unsup('more than 12 font styles (nearest used)', str(px)); return 0
     G.font_specs.append((ttf, px)); return len(G.font_specs) - 1
+
+def screen_font(ttf, raw):
+    """a font a screen text asks for (screens are compiled before the gui fonts): index into G.screen_fonts; the
+    FMAP section maps it to its atlas entry"""
+    G.__dict__.setdefault('screen_fonts', [])
+    key = (ttf, round(raw, 2))
+    if key not in G.screen_fonts: G.screen_fonts.append(key)
+    return G.screen_fonts.index(key)
+
+_FONTOBJ = {}
+def _font(ttf, px):
+    k = (hash(ttf) if ttf else None, px)
+    if k not in _FONTOBJ:
+        fb = next((p for p in (HERE / 'DejaVuSans.ttf', pathlib.Path('/usr/share/fonts/TTF/DejaVuSans.ttf')) if p.exists()), None)
+        try: _FONTOBJ[k] = ImageFont.truetype(io.BytesIO(ttf), px) if ttf else ImageFont.truetype(str(fb), px)
+        except Exception: _FONTOBJ[k] = ImageFont.truetype(str(fb), px)
+    return _FONTOBJ[k]
+def x_height(ttf, px):
+    """height of a lower-case x in px (small caps fonts: their small x) at this pixel size"""
+    bb = _font(ttf, int(px)).getbbox('x')
+    return max(0, bb[3] - bb[1])
+X_FLOOR = float(os.environ.get('X_FLOOR', 5))
+NONMAIN_K = float(os.environ.get('NONMAIN_K', 0.4))   # share of the boost (factor - 1) for styles other than the main dialogue (fewer page breaks)       # smallest readable x-height on the PSP screen (px)
+
+def resolve_font_sizes():
+    """Readability on the PSP (one rule for every text style). The main dialogue style (the font of the character
+    with the most say lines, else the gui dialogue font) sets F, the factor that brings it to FONT_MIN (13 px
+    Normal). Every style below FONT_MIN at screen scale gets the same factor (relative sizes kept) and at least the
+    size where its own x-height reaches X_FLOOR (tiny text stays smaller than dialogue, just readable); text at
+    FONT_MIN or bigger stays at pure screen scale; order is kept (a style never ends up bigger than a style that
+    is bigger at screen scale). Returns the baked px per spec and fills G.font_vars (Small / Large variants of
+    every boosted style: 12/13 and 15/13 of it)."""
+    specs = G.font_specs
+    uses = getattr(G, 'say_uses', collections.Counter())
+    main = 0
+    for cid, _ in uses.most_common():
+        if cid is not None and 0 <= cid < len(G.chars) and G.chars[cid].get('what_spec', -1) >= 0: main = G.chars[cid]['what_spec']
+        break
+    raw_m = specs[main][1] or FONT_MIN
+    F = max(1.0, FONT_MIN / raw_m)
+    def floor_px(t):
+        for p in range(6, 40):
+            if x_height(t, p) >= X_FLOOR: return p
+        return 13
+    ref = x_height(specs[main][0], FONT_MIN)
+    def text_w(t, p): return _font(t, int(p)).getlength('the quick brown fox jumps over a lazy dog')
+    refw = text_w(specs[main][0], FONT_MIN)
+    scr = set(getattr(G, 'screen_font_spec', []))
+    final = {}; fixed = set()
+    for i, (t, raw) in enumerate(specs):
+        k = NONMAIN_K                                   # styles other than the main dialogue: part of the boost (fewer page breaks)
+        low = raw < FONT_MIN or (i not in scr and raw < 1.4 * FONT_MIN and (x_height(t, round(raw)) < ref or text_w(t, round(raw)) < 0.9 * refw))   # small, small-eyed or condensed (handwriting)
+        if i == main: final[i] = FONT_MIN
+        elif not low: final[i] = raw; fixed.add(i)                             # readable as it is (titles stay)
+        else: final[i] = max(raw, raw * (1 + k * (F - 1)), floor_px(t))
+    # say-row fonts (most used first) are kept apart when fonts are merged to 12 atlas entries
+    G.font_keep = [main] + [G.chars[c]['what_spec'] for c, _ in uses.most_common() if c is not None and 0 <= c < len(G.chars) and G.chars[c].get('what_spec', -1) >= 0]
+    # keep the order: never bigger than a style that is bigger at screen scale (but never below screen scale)
+    for i in sorted(range(len(specs)), key=lambda i: specs[i][1]):      # never smaller than a style smaller at screen scale
+        smaller = [final[j] for j in range(len(specs)) if specs[j][1] < specs[i][1] and (j in scr) == (i in scr)]
+        if smaller and final[i] < max(smaller) and i not in fixed: final[i] = max(smaller)
+    for i in sorted(range(len(specs)), key=lambda i: -specs[i][1]):
+        bigger = [final[j] for j in range(len(specs)) if specs[j][1] > specs[i][1] and (j in scr) == (i in scr)]   # within dialogue / within screen texts
+        if bigger and final[i] > min(bigger): final[i] = max(specs[i][1], min(bigger))
+    out = [int(round(final[i])) for i in range(len(specs))]
+    G.font_vars = {}
+    for i, (t, raw) in enumerate(list(specs)):
+        if out[i] > round(raw):          # boosted: follows the Text size preference
+            sm, lg = max(floor_px(t) if i not in (0, 3, main) else FONT_MIN - 1, int(round(out[i] * 12 / 13))), int(round(out[i] * 15 / 13))
+            G.font_vars[i] = (len(out), len(out) + 1); out += [sm, lg]; G.font_specs.append((t, -1)); G.font_specs.append((t, -1))
+    return out
 
 def gui_fonts():
     """(ttf bytes or None, px) for: dialogue, name, interface (menus, buttons), choice"""
@@ -1961,9 +2561,9 @@ def gui_fonts():
             if n: return VFSI.read(n)
             if v.strip().startswith(('"', "'")): return b''      # named but not shipped: Ren'Py's own DejaVuSans
         return None
-    def px(k, dflt, mn):
+    def px(k, dflt, mn):          # at screen scale; resolve_font_sizes() applies the readability rule
         v = gui_val(k); v = v if isinstance(v, (int, float)) else dflt
-        return max(mn, int(round(v * sc)))
+        return round(v * sc, 2)
     env = int(os.environ.get('FONT_PX', 0)), int(os.environ.get('NAME_PX', 0))
     def first(*ks):
         for k in ks:
@@ -2109,19 +2709,30 @@ def say_styles(g):
                 n = VFSI.find(font, ('', 'fonts/', 'gui/fonts/'))
                 ttf = VFSI.read(n) if n else b''            # not shipped: Ren'Py's DejaVuSans (our fallback)
             base = G.font_specs[0]
-            pxs = max(FONT_MIN, int(round(size * sc))) if isinstance(size, (int, float)) else base[1]
+            pxs = size * sc if isinstance(size, (int, float)) else base[1]
             fi = font_index(ttf if ttf is not None else base[0], pxs)
         wfont = kv('who_font'); wsize = kv('who_size'); wi = -1
         if isinstance(wfont, str) or isinstance(wsize, (int, float)):
             n = VFSI.find(wfont, ('', 'fonts/', 'gui/fonts/')) if isinstance(wfont, str) else None
             base = G.font_specs[1]
-            wi = font_index(VFSI.read(n) if n else (b'' if isinstance(wfont, str) else base[0]), max(FONT_MIN_UI, int(round(wsize * sc))) if isinstance(wsize, (int, float)) else base[1])
+            wi = font_index(VFSI.read(n) if n else (b'' if isinstance(wfont, str) else base[0]), wsize * sc if isinstance(wsize, (int, float)) else base[1])
         col = kv('what_color'); col = hexcolor(col) if isinstance(col, str) and col.startswith('#') else 0
         ta = kv('what_text_align'); ta = int(round(ta * 1000)) if isinstance(ta, (int, float)) else -1
-        xp, yp, xs = kv('what_xpos'), kv('what_ypos'), kv('what_xsize')
-        wxp = wx + px(xp, ww) if isinstance(xp, (int, float)) else -99999
-        wyp = px(yp, wh or H) if isinstance(yp, (int, float)) else -99999
+        xp, yp, xs = kv('what_xpos', kv('what_xalign')), kv('what_ypos'), kv('what_xsize')
         wxs = max(140, px(xs, ww)) if isinstance(xs, (int, float)) else 0
+        # the column's left edge: xpos minus the anchor's share of its width (xanchor / xalign of the style, else the
+        # say_dialogue anchor it inherits); the x stored is the left edge, as for dialogue_xpos
+        # a what_style replaces say_dialogue (its own parent chain, default anchor 0), so say_dialogue's anchor is
+        # inherited only without one (STP's Princess: xpos 100 is her column's left edge)
+        ws = kw.get('what_style', '').strip('"\'') if kw.get('what_style') else ''
+        tp = ws and any(k == 'properties' and 'text_properties' in str(v) for sn in SCR.style_chain(ws) for k, v in SCR.STYLES.get(sn, {}).get('props', []))
+        dflt_xa = 0 if ws and not tp else (xanc if isinstance(xanc, (int, float)) else 0)     # gui.text_properties brings the dialogue xalign
+        xa_ = kv('what_xanchor', kv('what_xalign', dflt_xa))
+        xa_ = xa_ if isinstance(xa_, float) else (xa_ / (wxs or dw) if isinstance(xa_, int) and (wxs or dw) else 0.0)
+        wxp = wx + px(xp, ww) - int(round(xa_ * (wxs or dw))) if isinstance(xp, (int, float)) else -99999
+        wyp = px(yp, wh or H) if isinstance(yp, (int, float)) else -99999
+        if wyp == g.get('dialogue_ypos'): wyp = -99999       # a what_style at the say dialogue's own ypos (STP's voice_style) is box dialogue, not free text
+        c['what_spec'] = fi
         rows.append((fi, col, ta, wxp, wyp, wxs, wi))
     G.say_rows = rows
 
@@ -2142,14 +2753,18 @@ def main():
     if out.exists(): shutil.rmtree(out)
     out.mkdir(parents=True)
     VFSI = vfs = VFS(gdir)
+    phase('start')
     srcs = decompile_all(vfs, out / 'work')
+    phase('decompile')
     # movie channels the game fills with Play("<channel>", "<movie file>") (Movie(channel=...) displayables)
     G.channel_movies = {}
     for t in srcs.values():
         for m in re.finditer(r'''(?:Play|renpy\.music\.play)\(\s*["'](\w+)["']\s*,\s*["']([^"']+\.(?:webm|ogv|mp4|mkv|avi|mpe?g|m2v))["']''', t):
             G.channel_movies.setdefault(m.group(1), m.group(2))
     trees = {n: blocks(t, n) for n, t in sorted(srcs.items())}
+    PY.cv = sys.modules[__name__]
     for n, tr in trees.items(): collect(tr)
+    PY.add_prelude(srcs)
     # show <image> as <tag>: the tag's variants are "<image words>" -> the image's displayables
     for t in srcs.values():
         for m in re.finditer(r'^\s*show\s+([\w ]+?)\s+as\s+(\w+)', t, re.M):
@@ -2176,13 +2791,27 @@ def main():
         if lab in G.label_pc: G.code[pos] = G.label_pc[lab]
         else: unsup('jump to unknown label', lab); G.code[pos] = len(G.code)
     emit(OP['RETURN'])
+    phase('script')
     scr_report = SCR.build(out)
+    phase('screens')
     for n, v in G.overrides.items():
         if not n.startswith('config.'): G.vars[n] = v
-    for n, v in list(G.vars.items()):
-        iv = init_value(v) if isinstance(v, str) else None
-        if v is not None and iv is None: unsup('default value not simple', f'{n} = {v}')
-        G.var_init.append(iv or ('i', 0))
+    # variable start values; object-valued ones (Cls(...), [obj, ...]) are set by the init subroutine (pycompile), which
+    # may use more variables and subroutines: repeat until nothing new appears
+    order = {k: i for i, k in enumerate(G.defines)}
+    while True:
+        PY.compile_pending()
+        todo = list(G.vars.items())[len(G.var_init):]
+        if not todo: break
+        for n, v in todo:
+            src = v if isinstance(v, str) else G.defines.get(n) if v is None and isinstance(G.defines.get(n), str) else None
+            dv = init_value(src) if src is not None else None
+            if dv is not None: G.var_init.append(dv); continue
+            G.var_init.append(('i', 0))
+            if src is not None and n in G.decls and PY.init_expr(order.get(n, len(order)), n, src, n.startswith('persistent.')): continue
+            if v is not None: unsup('default value not simple', f'{n} = {v}')
+    pyc = PY.finish()
+    while len(G.var_init) < len(G.vars): G.var_init.append(('i', 0))
     # main menu background + music
     mm = vfs.find('gui/main_menu.png') or vfs.find('gui/main_menu.jpg')
     mm_id = file_id('file', mm) if mm else -1
@@ -2190,6 +2819,7 @@ def main():
     mmm_id = audio_file(mmm, 0) if mmm else -1
     style_outlines(trees)
     G.font_specs = gui_fonts()
+    G.screen_font_spec = [font_index(t, r) for t, r in getattr(G, 'screen_fonts', [])]
     gui_skin()
     hint = main_menu_hint(trees)       # background the game's own main_menu screen uses (until screens render it)
     if hint and hint[0] == 'movie':
@@ -2216,15 +2846,16 @@ def main():
              'unsupported / approximated (count, first example):'] + [f'  {v:5d}  {k}: {EXAMPLES[k]}' for k, v in LOG.most_common()]
         r += ['gui skin: ' + ', '.join(f'{k}={v}' for k, v in sorted((getattr(G, 'gui', {}) or {}).items())), 'say rows: ' + repr(getattr(G, 'say_rows', [])), 'fonts: ' + repr([f[1] for f in getattr(G, 'font_specs', [])])]
         (out / 'report.txt').write_text('\n'.join(r) + '\n'); print('\n'.join(r[:40])); return
+    phase('script')
     asset_stats = convert_assets(out)
     for m in G.movies:
         if m['fid'] in G.movie_music and m['audio'] >= 0: mmm_id = m['audio']
-    fsize, nsize = G.font_specs[0][1], G.font_specs[1][1]; gf = G.font_specs
-    # Text size preference (Small / Normal / Large): fonts held at the readability minimum get a size below and above
-    G.font_vars = {}
-    for i, (t, px) in enumerate(list(G.font_specs)):
-        if px == FONT_MIN: G.font_vars[i] = (font_index(t, FONT_MIN - 1), font_index(t, FONT_MIN + 2))
-    nglyph = build_font(out, G.font_specs)
+    G.font_raw = list(G.font_specs)
+    G.font_px = resolve_font_sizes()           # readability rule; Small / Large variants (FVAR)
+    gf = [(t, G.font_px[i]) for i, (t, _) in enumerate(G.font_specs)]
+    G.font_report = ', '.join(f'{r:g}->{G.font_px[i]}' for i, (_, r) in enumerate(G.font_raw))
+    nglyph = build_font(out, gf)
+    phase('font')
     # ---- script.bin
     for f in G.files: G.s(f.get('path', ''))
     for k in list(getattr(G, 'gui', {}) or {}) + ['font_dialogue', 'font_name', 'font_ui', 'font_choice']: G.s(k)
@@ -2232,13 +2863,13 @@ def main():
         if 'image_name' in c: G.s(c['image_name'])
     for n in list(G.label_pc) + list(G.vars) + [t['name'] for t in G.tags]: G.s(n)
     def sect(fmt, rows): return struct.pack('<I', len(rows)) + b''.join(struct.pack(fmt, *r) for r in rows)
-    b = struct.pack('<4sIHHii', b'RVN1', 2, G.screen_w, G.screen_h, mm_id, mmm_id)
+    b = struct.pack('<4sIHHii', b'RVN1', SCRIPT_VERSION, G.screen_w, G.screen_h, mm_id, mmm_id)
     b += struct.pack('<ii', G.label_pc.get('start', 0), G.s(G.name))
     sb = b''.join(struct.pack('<H', len(s.encode('utf-8'))) + s.encode('utf-8') for s in G.strings)
     b += struct.pack('<II', len(G.strings), len(sb)) + sb
     b += sect('<HhhhhHHBB', [(G.s(f.get('path', '')), f['ox'], f['oy'], f['w'], f['h'], f['ow'], f['oh'],
-                             {'file': 0, 'solid': 1, 'mp3': 2, 'pcm': 3, 'voice': 4, 'movie': 5, 'anim': 6, 'cswitch': 7}[f['kind']], f.get('fmt', 0)) for f in G.files])
-    b += sect('<I', [(f['src'] if f['kind'] == 'solid' else 0,) for f in G.files])
+                             {'file': 0, 'solid': 1, 'mp3': 2, 'pcm': 3, 'voice': 4, 'movie': 5, 'anim': 6, 'cswitch': 7, 'dyntext': 8}[f['kind']], f.get('fmt', 0)) for f in G.files])
+    b += sect('<I', [(f['src'] if f['kind'] == 'solid' else f.get('color', 0),) for f in G.files])
     rows = []
     for t in G.tags:
         n = len(t['ent'])         # over 255 variants: flag 0x80 + a u16 count (players before 2026-12-04 read u8)
@@ -2248,7 +2879,7 @@ def main():
     b += struct.pack('<I', len(rows)) + b''.join(rows)
     b += sect('<hhhhhh', G.places)
     b += sect('<iIiBB', [(c['name'], c['color'], c['image'], c.get('nvl', 0), c.get('centered', 0)) for c in G.chars])
-    b += sect('<iBi', [(G.s(n), {'s': 1, 'L': 2, 'D': 3}.get(iv[0], 0), iv[1]) for n, iv in zip(G.vars, G.var_init)])
+    b += sect('<iBi', [(G.s(n), {'s': 1, 'L': 2, 'D': 3, 'f': 4}.get(iv[0], 0), iv[1]) for n, iv in zip(G.vars, G.var_init)])
     b += sect('<ii', [(G.s(n), pc) for n, pc in G.label_pc.items()])
     b += sect('<i', [(x,) for x in G.exprs])
     b += sect('<i', [(x,) for x in G.code])
@@ -2271,6 +2902,9 @@ def main():
     # CSW1: run-time ConditionSwitch pictures: file id of the switch, branch count, (expression, file) per branch
     csw = [(fi['id'], G.cswitches[fi['src']]) for fi in G.files if fi['kind'] == 'cswitch']
     b += b'CSW1' + struct.pack('<I', len(csw)) + b''.join(struct.pack('<ii', fid, len(rows)) + b''.join(struct.pack('<ii', e, f) for e, f in rows) for fid, rows in csw)
+    b += b'FMAP' + sect('<i', [(G.font_map[i],) for i in getattr(G, 'screen_font_spec', [])])    # screen text fonts -> atlas entry
+    b += b'PYC1' + sect('<i', [(x,) for x in pyc])                        # subroutines + classes (pycompile.finish)
+    b += b'LFP1' + sect('<I', [(fp,) for fp in label_fingerprints()])     # keep last: older players stop at it
     (out / 'script.bin').write_bytes(b)
     # data.pak: script, font, images and audio in one file (one file to copy to the card; one open + seek per
     # asset on the PSP instead of a FAT directory scan among thousands of files)
@@ -2278,6 +2912,7 @@ def main():
     idx = b''.join(struct.pack('<H', len(n)) + n.encode() + b'\0' * 8 for n in names)
     PAK_VERSION = 2                     # RPK2 = RPK1 + u32 format version (player reads both)
     off = (16 + len(idx) + 15) & ~15; ents = []
+    phase('script')
     with open(out / 'data.pak', 'wb') as pk:
         pk.write(b'\0' * off)
         for n in names:
@@ -2291,11 +2926,15 @@ def main():
     conv = (out / 'data.pak').stat().st_size
     r = [f'game: {G.name}  ({gdir})', f'screen {G.screen_w}x{G.screen_h} -> scale {geom()[0]:.3f}, area {geom()[1]}x{geom()[2]} at +{geom()[3]}+{geom()[4]}',
          f'labels {len(G.label_pc)}  code words {len(G.code)}  strings {len(G.strings)}  vars {len(G.vars)}  chars {len(G.chars)}',
-         f'image tags {len(G.tags)}  files {len(G.files)}  placements {len(G.places)}  glyphs {nglyph} (fonts px: dialogue {gf[0][1]}, names {gf[1][1]}, menus {gf[2][1]}, choices {gf[3][1]}; atlas entries {max(G.font_map) + 1})',
+         f'image tags {len(G.tags)}  files {len(G.files)}  placements {len(G.places)}  glyphs {nglyph} (fonts px: dialogue {gf[0][1]}, names {gf[1][1]}, menus {gf[2][1]}, choices {gf[3][1]}; atlas entries {max(G.font_map) + 1})', f'font sizes (screen scale -> PSP px): {G.font_report}',
          f'statements in labels: {G.stmt_total}, compiled fully: {G.stmt_ok} ({100.0 * G.stmt_ok / max(1, G.stmt_total):.1f}%)',
          f'game folder size {orig / 1e6:.1f} MB -> converted {conv / 1e6:.1f} MB  (images {asset_stats["img_in"] / 1e6:.1f} -> {asset_stats["img_out"] / 1e6:.1f} MB, audio {asset_stats["aud_in"] / 1e6:.1f} -> {asset_stats["aud_out"] / 1e6:.1f} MB)',
          f'movies {asset_stats["movies"]} (video {asset_stats["movies_video"]}: {asset_stats["video_bytes"] / 1e6:.1f} MB, frame loops {asset_stats["movies_anim"]}: {asset_stats["anim_kb"]} KB of textures), tiled images {asset_stats["tiled"]}, long sounds cut to {LONG_SOUND_S} s loops {asset_stats["sounds_cut"]}',
-         f'convert time {time.time() - t0:.1f} s', '', 'unsupported / approximated (count, first example):']
+         f'convert time {time.time() - t0:.1f} s',
+         'phases: ' + ', '.join(f'{k} {v:.1f} s' for k, v in PHASE.items()) + f'; read {READ["bytes"] / 1e6:.0f} MB in {READ["reads"]} reads; '
+         + 'sound thread time: ' + ', '.join(f'{k} {AUD_T[k]:.0f} s ({AUD_T[k + "_n"]:.0f} files, {AUD_T[k + "_mb"]:.0f} MB)' for k in ('voice', 'mp3', 'pcm') if AUD_T[k + '_n'])
+         + f'; cached: {asset_stats["img_cached"]} pictures, {asset_stats["aud_cached"]} sounds',
+         '', 'unsupported / approximated (count, first example):']
     for k, v in LOG.most_common(): r.append(f'  {v:5d}  {k}: {EXAMPLES[k]}')
     r.append(''); r += scr_report
     r.append(''); r.append('image tags (entries):')
@@ -2303,6 +2942,8 @@ def main():
     r.append('gui skin: ' + (', '.join(f'{k}={v}' for k, v in sorted(G.gui.items())) if getattr(G, 'gui', None) else 'none'))
     r.append('layers: ' + ', '.join(f'{k}={v}' for k, v in sorted(G.layerz.items(), key=lambda x: x[1])))
     (out / 'report.txt').write_text('\n'.join(r) + '\n')
+    if DUMP_CODE: (out / 'code.json').write_text(__import__('json').dumps(dict(code=G.code, exprs=G.exprs, vars=list(G.vars), strings=G.strings, pyc=pyc, init=[(k, [y for x in G.list_inits[v][1] for y in [x[1] if x[0] == 0 else G.strings[x[1]]]] if k in 'LD' else (G.strings[v] if k == 's' and isinstance(v, int) and 0 <= v < len(G.strings) else v)) for k, v in G.var_init])))
+    if DUMP_CODE: (out / 'code.txt').write_text(''.join('%6d %s:%d %s\n' % x for x in getattr(G, 'srcmap', [])))
     print('\n'.join(r))
 
 if __name__ == '__main__':

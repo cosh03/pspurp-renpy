@@ -18,14 +18,42 @@ static long lr_size;
 static int lr_on, lr_done, lr_err;
 static unsigned long long lr_t0;
 static char lr_buf[2600];
+/* One writer at a time: the PSP's FAT driver is not safe for two handles on one file. HW test 2026-12-04
+ * (pspurp-link/../fattest): 3 threads doing open(APPEND)/write/close on one file lost 23% of the lines and leaked
+ * clusters even with clean closes; with a rename/truncate in between it leaked 200+ clusters per run, left
+ * 1166 ghost directory entries, cross-linked the directory and freed a cluster of another file (launcher.log).
+ * The main thread, the watchdog, the loader and the exit callback all log here, so every record is formatted
+ * and written under this semaphore (a line that can't get it within 1 s is dropped, never written unlocked).
+ * The file is also capped (LR_MAX): a log never grows without bound. */
+#define LR_MAX (256 * 1024)
+static SceUID lr_sema = -1;
+static int lr_lock(void) {
+	if (lr_sema < 0) return 1;
+	SceUInt to = 1000000;
+	return sceKernelWaitSema(lr_sema, 1, &to) >= 0;
+}
+static void lr_unlock(void) { if (lr_sema >= 0) sceKernelSignalSema(lr_sema, 1); }
 
 unsigned lr_tenths(void) {
 	if (!lr_on) return 0;
 	return (unsigned)((sceKernelGetSystemTimeWide() - lr_t0) / 100000ULL);
 }
 
-static void lr_write(const char *s, int n) {
-	if (!lr_on || n <= 0) return;
+/* The memory stick's FAT keeps a file's new size in a cache until something flushes it: a run that ends with the
+ * power switch (a stuck game started from the XMB, no launcher to return to) left a 0-byte lastrun.log. The
+ * device is synced after the header, at most every 2 s while lines are written, and at exit — always under lr_sema
+ * (lr_lock), like every write: a sync never runs beside another thread's open/append/close. */
+static char lr_dev[16];
+static unsigned long long lr_synced;
+static void lr_sync(int force) {
+	if (!lr_dev[0]) return;
+	unsigned long long t = sceKernelGetSystemTimeWide();
+	if (!force && t - lr_synced < 2000000ULL) return;
+	lr_synced = t;
+	sceIoSync(lr_dev, 0);
+}
+static void lr_write(const char *s, int n) {   /* caller holds the lock (the sync below runs under it too) */
+	if (!lr_on || n <= 0 || lr_size + n > LR_MAX) return;
 	SceUID fd = sceIoOpen(lr_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
 	if (fd >= 0) {
 		sceIoLseek32(fd, 0, PSP_SEEK_END);
@@ -33,9 +61,10 @@ static void lr_write(const char *s, int n) {
 		sceIoClose(fd);
 	}
 	lr_size += n;
+	lr_sync(0);
 }
 
-void lr_line(const char *key, const char *value) {
+static void lr_line_locked(const char *key, const char *value) {
 	if (!lr_on) return;
 	if (!strcmp(key, "error")) lr_err = 1;
 	int n = snprintf(lr_buf, sizeof lr_buf, "%s=", key);
@@ -53,13 +82,21 @@ void lr_line(const char *key, const char *value) {
 	lr_write(lr_buf, n);
 }
 
+void lr_line(const char *key, const char *value) {
+	if (!lr_on || !lr_lock()) return;
+	lr_line_locked(key, value);
+	lr_unlock();
+}
+
 void lr_printf(const char *key, const char *fmt, ...) {
 	static char tmp[1024];
+	if (!lr_on || !lr_lock()) return;
 	va_list ap;
 	va_start(ap, fmt);
 	vsnprintf(tmp, sizeof tmp, fmt, ap);
 	va_end(ap);
-	lr_line(key, tmp);
+	lr_line_locked(key, tmp);
+	lr_unlock();
 }
 
 void lr_start(const char *path, const char *player, const char *version, const char *game, const char *game_dir,
@@ -71,10 +108,19 @@ void lr_start(const char *path, const char *player, const char *version, const c
 		size_t c = strlen(cwd);
 		snprintf(lr_path, sizeof lr_path, "%s%s%s", cwd, c && cwd[c - 1] != '/' ? "/" : "", path);
 	} else snprintf(lr_path, sizeof lr_path, "%s", path);
+	{ const char *c = strchr(lr_path, ':'); int l = c ? (int)(c - lr_path) + 1 : 0; if (l > 0 && l < (int)sizeof lr_dev) { memcpy(lr_dev, lr_path, l); lr_dev[l] = 0; } }
 	lr_t0 = sceKernelGetSystemTimeWide();
+	{	/* the previous run's log is kept as lastrun.prev.log (a freeze + relaunch no longer loses it) */
+		char prev[sizeof lr_path + 8]; size_t l = strlen(lr_path);
+		if (l > 4 && !strcmp(lr_path + l - 4, ".log")) snprintf(prev, sizeof prev, "%.*s.prev.log", (int)(l - 4), lr_path);
+		else snprintf(prev, sizeof prev, "%s.prev", lr_path);
+		SceIoStat st;
+		if (sceIoGetstat(lr_path, &st) >= 0) { sceIoRemove(prev); sceIoRename(lr_path, prev); }
+	}
 	SceUID fd = sceIoOpen(lr_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
 	if (fd < 0) return;
 	sceIoClose(fd);
+	if (lr_sema < 0) lr_sema = sceKernelCreateSema("lastrun", 0, 1, 1, NULL);
 	lr_on = 1; lr_size = 0; lr_done = 0;
 	lr_line("lastrun", "1");
 	lr_line("player", player);
@@ -88,6 +134,7 @@ void lr_start(const char *path, const char *player, const char *version, const c
 	gmtime_r(&t, &tm);
 	lr_printf("start", "%04d-%02d-%02d %02d:%02d:%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
 	          tm.tm_min, tm.tm_sec);
+	if (lr_lock()) { lr_sync(1); lr_unlock(); }   /* every sync under the writers' lock */
 }
 
 void lr_milestone(const char *name) {
@@ -109,6 +156,7 @@ void lr_exit(const char *reason) {
 	lr_done = 1;
 	unsigned t = lr_tenths();
 	lr_printf("exit", "%s t=%u.%u", reason, t / 10, t % 10);
+	if (lr_lock()) { lr_sync(1); lr_unlock(); }
 }
 
 /* HOME -> "Quit game? Yes", from the exit callback (its own thread): exit=home + leave=xmb in one write from a
@@ -120,7 +168,7 @@ void lr_home_exit_game(void) {
 		char b[64];
 		unsigned t = lr_tenths();
 		int n = snprintf(b, sizeof b, "exit=home t=%u.%u\nleave=xmb\n", t / 10, t % 10);
-		lr_write(b, n);
+		if (lr_lock()) { lr_write(b, n); lr_sync(1); lr_unlock(); }
 	}
 	sceKernelExitGame();
 	for (;;) sceKernelSleepThread();

@@ -106,5 +106,5 @@ static int fsz(int f) {
 static void apply_text_size(void) {
 	FD = fsz(FD0); FC = fsz(FC0);
 	if (say_text >= 0 && say_buf[0]) { SayCol k = say_col(say_char, 0); int nv = say_char >= 0 && say_char < nchar && chars[say_char].nvl;   /* re-wrap the line on screen */
-		say_font_cur = k.font; nlines = wrap(nv ? FD : k.font, say_buf, nv ? SCR_W - 48 : k.w, ls, le); say_page = 0; say_seg = say_buf; }
+		say_font_cur = k.font; nlines = wrap(nv ? FD : k.font, say_buf, nv ? SCR_W - 48 : k.w, ls, le); say_page = 0; say_seg = say_buf; say_paginate(); }
 }

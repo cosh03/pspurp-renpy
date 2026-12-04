@@ -27,13 +27,15 @@ USED_UNSUP = set()
 OP_SCREEN = 64
 NONE = -0x7fffffff
 FRAC = 0x10000000              # fraction f is stored as FRAC + round(f * 10000)
+DYN = 0x30000000               # DYN + expression id: a position the player evaluates (int = game px, float = fraction)
 T = dict(FIXED=1, VBOX=2, HBOX=3, GRID=4, FRAME=5, TEXT=6, TEXTBUTTON=7, IMAGEBUTTON=8, BUTTON=9, IMAGE=10, NULL=11,
-         IMAGEMAP=12, HOTSPOT=13, TIMER=14, KEY=15, BAR=16)
+         IMAGEMAP=12, HOTSPOT=13, TIMER=14, KEY=15, BAR=16, FOR=17, INPUT=18)
 FIELDS = ('type cond kid0 nkids xpos ypos xanchor yanchor xoff yoff w h xmax ymax xmin ymin xfill yfill spacing cols '
           'padx pady text font color hcolor scolor icolor idle hover sidle shover insens bg hbg action sensitive selected '
           'hx hy hw hh timer repeat key bval brange bdelay bold flags').split()
 A = dict(NULL=0, JUMP=1, JUMPX=2, CALL=3, RETURN=4, SETVAR=5, TOGGLE=6, SHOW=7, HIDE=8, TOGGLESCREEN=9, IF=10, PLAY=11,
-         STOP=12, START=13, SHOWMENU=14, MAINMENU=15, QUIT=16)
+         STOP=12, START=13, SHOWMENU=14, MAINMENU=15, QUIT=16,
+         CODE=17)    # CODE pc: game code compiled by pycompile.py (Action subclasses, Function(game_fn))
 MENUS = {'save': 1, 'load': 2, 'preferences': 3, 'history': 4}
 # PSP buttons (psp ctrl bits) for `key` statements
 KEYS = {'K_LEFT': 0x80, 'input_left': 0x80, 'focus_left': 0x80, 'K_RIGHT': 0x20, 'input_right': 0x20, 'focus_right': 0x20,
@@ -43,6 +45,8 @@ KEYS = {'K_LEFT': 0x80, 'input_left': 0x80, 'focus_left': 0x80, 'K_RIGHT': 0x20,
         'input_cancel': 0x2000, 'hide_windows': 0x1000, 'h': 0x1000, 'rollback': 0x100, 'mousedown_4': 0x100}
 F_MODAL, F_OK, F_FOCUS, F_EXIT = 1, 2, 4, 8
 
+# renpy.variant(...) on the PSP: a handheld console with a small screen (pc-only entries such as key bindings hide)
+PSP_VARIANTS = ('console', 'small')
 DISPLAYABLES = {'fixed', 'vbox', 'hbox', 'grid', 'vpgrid', 'frame', 'window', 'text', 'label', 'textbutton', 'imagebutton',
                 'button', 'image', 'add', 'null', 'imagemap', 'hotspot', 'hotbar', 'timer', 'key', 'bar', 'vbar', 'side',
                 'viewport', 'use', 'if', 'elif', 'else', 'showif', 'default', '$', 'python', 'on', 'has', 'for', 'input',
@@ -149,7 +153,7 @@ def snode(n, depth):
         if fn in ('int', 'float', 'absolute') and n.args: return {'int': int, 'float': float, 'absolute': int}[fn](snode(n.args[0], depth))
         if fn == 'renpy.variant' and n.args:
             v = snode(n.args[0], depth); v = v if isinstance(v, (list, tuple)) else [v]
-            return any(x in ('pc', 'large') for x in v)
+            return any(x in PSP_VARIANTS for x in v)
         raise Unknown(ast.unparse(n))
     if isinstance(n, (ast.Name, ast.Attribute)):
         nm = ast.unparse(n)
@@ -175,6 +179,9 @@ class Rename(ast.NodeTransformer):
         return n
     def visit_Call(self, n):
         fn = ast.unparse(n.func)
+        if fn in ('ScreenVariableInputValue', 'LocalVariableInputValue') and n.args and isinstance(n.args[0], ast.Constant) \
+                and n.args[0].value in CUR.get('locals', {}):
+            n.args[0] = ast.Constant(CUR['locals'][n.args[0].value])
         if fn == 'renpy.variant':
             try: return ast.Constant(snode(n, 0))
             except Unknown: pass
@@ -248,6 +255,29 @@ def gui_props(kind, k):
     return out
 
 # ----------------------------------------------------------------------------------------------- nodes
+_LEAD = re.compile(r'^((?:\{(?:=[\w.]+|font=[^}]+|size=\d+)\})+)(.*?)((?:\{/(?:=[\w.]*|font|size)\})*)$', re.S)
+def lead_font(s, n):
+    """a text whose leading tags pick a font ({=style} with a font, {font=...}, then {size=N}): the node is drawn in
+    that font at that size (one baked font per text; the tags are taken off), else the text is unchanged"""
+    m = _LEAD.match(s)
+    if not m: return s
+    ttf = size = None
+    for t in re.findall(r'\{(=[\w.]+|font=[^}]+|size=\d+)\}', m.group(1)):
+        if t.startswith('='):
+            pr = dict(style_props(t[1:]))
+            f = try_sval(pr['font']) if 'font' in pr else None
+            if isinstance(f, str): ttf = f
+            z = try_sval(pr['size']) if 'size' in pr else None
+            if isinstance(z, (int, float)) and size is None: size = z
+        elif t.startswith('font='): ttf = t[5:]
+        else: size = int(t[5:])
+    if not ttf: return s
+    f = cv.VFSI.find(ttf, ('', 'fonts/', 'gui/fonts/')) if getattr(cv, 'VFSI', None) else None
+    if not f: return s
+    if not isinstance(size, (int, float)): size = cv.gui_val('text_size') or 22 * cv.G.screen_h / 720
+    n['font'] = 2 + cv.screen_font(cv.VFSI.read(f), size * geom()[0])
+    return m.group(2)
+
 def new_node(typ, cond):
     n = {f: NONE for f in FIELDS}
     n.update(type=T[typ], cond=cond, kids=[], nkids=0, kid0=-1, xfill=0, yfill=0, cols=1, spacing=NONE, padx=NONE, pady=NONE,
@@ -280,8 +310,15 @@ def apply_prop(n, k, v, ctx, quiet=False):
             if not quiet: U('dynamic property ' + k, v)
             raise
     try:
-        if k in ('xpos', 'ypos', 'xanchor', 'yanchor'): n[k] = pos_val(sv())
-        elif k in ('xalign', 'yalign'): n[k[0] + 'pos'] = n[k[0] + 'anchor'] = pos_val(float(sv()))
+        if k in ('xpos', 'ypos', 'xanchor', 'yanchor') and try_sval(v) is None and re.match(r'[A-Za-z_(]', v.strip()):
+            before = cv.LOG.get('expression', 0); e = expr(v)       # xpos cup_positions[0]: evaluated by the player
+            if cv.LOG.get('expression', 0) != before: U('dynamic property ' + k, v)
+            else: n[k] = DYN + e; n.setdefault('_ex', set()).add(k)
+        elif k in ('xpos', 'ypos', 'xanchor', 'yanchor'): n[k] = pos_val(sv()); n.setdefault('_ex', set()).add(k)
+        elif k in ('xalign', 'yalign'):        # Ren'Py: an explicit xpos / xanchor on the same node beats xalign
+            v_ = pos_val(float(sv())); ex = n.get('_ex', set())
+            if k[0] + 'pos' not in ex: n[k[0] + 'pos'] = v_
+            if k[0] + 'anchor' not in ex: n[k[0] + 'anchor'] = v_
         elif k in ('xcenter', 'ycenter'): n[k[0] + 'pos'] = pos_val(sv()); n[k[0] + 'anchor'] = pos_val(0.5)
         elif k in ('align', 'pos', 'anchor', 'offset', 'xysize', 'maximum', 'minimum', 'xycenter'):
             a, b = sv()
@@ -357,11 +394,11 @@ def color(v):
 
 BASE_STYLE = {'textbutton': 'button', 'imagebutton': 'image_button', 'button': 'button', 'text': 'text', 'label': 'label',
               'frame': 'frame', 'window': 'window', 'vbox': 'vbox', 'hbox': 'hbox', 'bar': 'bar', 'grid': 'grid',
-              'fixed': 'fixed', 'imagemap': 'imagemap', 'side': 'side', 'viewport': 'viewport'}
+              'fixed': 'fixed', 'imagemap': 'imagemap', 'side': 'side', 'viewport': 'viewport', 'input': 'input'}
 TYPE_OF = {'fixed': 'FIXED', 'side': 'FIXED', 'viewport': 'FIXED', 'vbox': 'VBOX', 'hbox': 'HBOX', 'grid': 'GRID',
            'vpgrid': 'GRID', 'frame': 'FRAME', 'window': 'FRAME', 'text': 'TEXT', 'label': 'TEXT', 'textbutton': 'TEXTBUTTON',
            'imagebutton': 'IMAGEBUTTON', 'button': 'BUTTON', 'image': 'IMAGE', 'add': 'IMAGE', 'null': 'NULL',
-           'imagemap': 'IMAGEMAP', 'hotspot': 'HOTSPOT', 'hotbar': 'BAR', 'timer': 'TIMER', 'key': 'KEY', 'bar': 'BAR', 'vbar': 'BAR'}
+           'imagemap': 'IMAGEMAP', 'hotspot': 'HOTSPOT', 'hotbar': 'BAR', 'timer': 'TIMER', 'key': 'KEY', 'bar': 'BAR', 'vbar': 'BAR', 'input': 'INPUT'}
 
 def andc(a, b):
     if a is None: return b
@@ -386,7 +423,11 @@ def build_kids(lines, cond, prefix, out, scr):
             if c is not None: chain.append(c)
             try:
                 v = sval(mine)
-                if not v: continue
+                if not v:
+                    # a Quit button kept for PC builds only: the PSP needs a way out too (back to the launcher)
+                    if 'renpy.variant' in (c or '') and any(re.search(r'\baction\s+Quit\(', k.text) for k in cv.walk(ln.kids)):
+                        build_kids(ln.kids, cond, prefix, out, scr)
+                    continue
                 mine = None if v else mine
             except Unknown: pass
             build_kids(ln.kids, andc(cond, mine), prefix, out, scr)
@@ -414,7 +455,22 @@ def build_kids(lines, cond, prefix, out, scr):
             if kw == 'modal' and try_sval(join(toks[1:])): CUR['flags'] |= F_MODAL
             if kw == 'tag': CUR['tag'] = toks[1][1]
             continue
-        if kw in ('$', 'python', 'on', 'for', 'input', 'drag', 'draggroup', 'mousearea', 'transclude', 'nearrect',
+        if kw == 'for':                        # for x in <list>: the kids once per element (player: T_FOR)
+            m = re.match(r'for\s+([A-Za-z_]\w*)\s+in\s+(.+?)\s*:\s*$', ln.text)
+            if not m: U('statement for (target)', ln.text); continue
+            var, it = m.group(1), m.group(2)
+            loc = CUR.setdefault('locals', {}); prev = loc.get(var)
+            loc[var] = mangle(scr, 'for_' + var)
+            n = new_node('FOR', -1 if cond is None else expr(cond))
+            n['text'] = expr('list(%s)' % it)
+            n['cols'] = cv.var_id(loc[var])
+            n['idle'] = {'VBOX': 1, 'HBOX': 2}.get(CUR.get('parent', 'FIXED'), 0)
+            n['spacing'] = CUR.get('parent_spacing') if CUR.get('parent_spacing') is not None else NONE
+            kids = []; build_kids(ln.kids, None, prefix, kids, scr); n['kids'] = kids
+            if prev is None: loc.pop(var)
+            else: loc[var] = prev
+            out.append(n); continue
+        if kw in ('$', 'python', 'on', 'drag', 'draggroup', 'mousearea', 'transclude', 'nearrect',
                   'dismiss', 'areapicker', 'has', 'layer'):
             if kw != 'has': U('statement ' + kw, ln.text)
             continue
@@ -423,6 +479,29 @@ def build_kids(lines, cond, prefix, out, scr):
             U('displayable ' + kw, ln.text); continue
         n = node_of(ln, toks, kw, cond, prefix, scr)
         if n: out.append(n)
+
+def text_expr_ok(P):
+    """`text v["name"]` / `text obj.items[0]`: a value expression the VM computes (interpolated at draw time)"""
+    try: t = ast.parse(P, mode='eval').body
+    except SyntaxError: return False
+    if not isinstance(t, (ast.Subscript, ast.Attribute, ast.Call)) or ']' in P and '[' not in P: return False
+    before = cv.LOG.get('expression', 0); cv.compile_expr(ast.unparse(Rename().visit(ast.parse(P, mode='eval')).body))
+    if cv.LOG.get('expression', 0) != before:
+        if before: cv.LOG['expression'] = before
+        else: cv.LOG.pop('expression', None); cv.EXAMPLES.pop('expression', None)
+        return False
+    return True
+
+def rename_text(s):
+    """[expr] interpolations with the screen's local names (defaults, for-loop variables) mangled"""
+    loc = CUR.get('locals', {})
+    if not loc or '[' not in s: return s
+    def sub(m):
+        body = m.group(1); mt = re.match(r'^(.*?)((?:![a-z]+)?(?::[^\]\[]*)?)$', body)
+        try: t = Rename().visit(ast.parse(mt.group(1), mode='eval'))
+        except SyntaxError: return m.group(0)
+        return '[' + ast.unparse(t) + mt.group(2) + ']'
+    return re.sub(r'(?<!\[)\[([^\[\]]+)\]', sub, s)
 
 def static_text(s):
     """[name] of a define/config/gui value (not a game variable) substituted at convert time"""
@@ -441,7 +520,8 @@ def node_of(ln, toks, kw, cond, prefix, scr):
     pos, props = split_args(head)
     # block properties, `has` box, child displayables
     kid_lines = []; has = None
-    for k in ln.kids:
+    kids_in = cond_actions(ln.kids, props)
+    for k in kids_in:
         kt = lex(k.text)
         if not kt: continue
         w = kt[0][1].rstrip(':')
@@ -451,6 +531,9 @@ def node_of(ln, toks, kw, cond, prefix, scr):
             kid_lines.append(k)
         elif PROP_RE.match(w): props += props_of(kt)
         else: kid_lines.append(k)
+    if kw == 'input':
+        inp = {k: v for k, v in props if k in INPUT_PROPS}
+        props = [(k, v) for k, v in props if k not in INPUT_PROPS]
     pref = prefix
     for k, v in props:
         if k in ('style_prefix', 'style_group'): pref = try_sval(v, pref)
@@ -473,10 +556,12 @@ def node_of(ln, toks, kw, cond, prefix, scr):
     if kw in ('text', 'label', 'textbutton'):
         try: s = sval(P)
         except Unknown: s = None
-        if isinstance(s, str): n['text'] = cv.G.s(cv.text_clean(static_text(s)))
-        elif P.startswith(('"', "'")): n['text'] = cv.G.s(cv.text_clean(static_text(cv.pystr(P))))
-        else: n['text'] = cv.G.s(cv.text_clean('[%s]' % P)) if re.fullmatch(r'[\w.]+', P) else -1
+        if isinstance(s, str): n['text'] = cv.G.s(cv.text_clean(rename_text(static_text(lead_font(s, n)))))
+        elif P.startswith(('"', "'")): n['text'] = cv.G.s(cv.text_clean(rename_text(static_text(lead_font(cv.pystr(P), n)))))
+        else: n['text'] = cv.G.s(cv.text_clean(rename_text('[%s]' % P))) if re.fullmatch(r'[\w.]+', P) or text_expr_ok(P) else -1
         if n['text'] < 0: U('text expression', P)
+    elif kw == 'input':
+        input_node(n, inp, scr)
     elif kw in ('add', 'image'):
         if P: n['idle'] = img_file(P)
     elif kw == 'hotspot':
@@ -499,11 +584,15 @@ def node_of(ln, toks, kw, cond, prefix, scr):
         if len(a) >= 1 and isinstance(a[0], int): n['cols'] = a[0]
     elif kw == 'imagebutton' and P:
         n['idle'] = img_file(P)
-    if kw in ('textbutton', 'imagebutton', 'button', 'hotspot') and n['action'] == 0 and 'action' not in dict(props) and 'clicked' not in dict(props):
-        pass
+    if kw in ('textbutton', 'imagebutton', 'button', 'hotspot') and n['action'] == 0 and 'action' in dict(props) \
+            and n.get('sensitive', -1) == -1:
+        n['sensitive'] = cv.compile_expr('False')     # its actions can't run on the PSP: shown disabled, not dead
     if kw in ('textbutton', 'imagebutton', 'button', 'hotspot'): CUR['nfocus'] += 1
     kids = []
+    outer = CUR.get('parent'), CUR.get('parent_spacing')
+    CUR['parent'] = TYPE_OF.get(has, 'VBOX') if has else TYPE_OF.get(kw, 'FIXED'); CUR['parent_spacing'] = n['spacing']
     build_kids(kid_lines, None, pref, kids, scr)
+    CUR['parent'], CUR['parent_spacing'] = outer
     if has and kids:
         box = new_node(TYPE_OF.get(has, 'VBOX'), -1); box['kids'] = kids
         if has in ('vbox', 'hbox') and pref:
@@ -511,6 +600,67 @@ def node_of(ln, toks, kw, cond, prefix, scr):
         kids = [box]
     n['kids'] = kids
     return n
+
+INPUT_PROPS = {'value', 'default', 'length', 'allow', 'exclude', 'id', 'changed', 'pixel_width', 'copypaste', 'prefix',
+               'suffix', 'mask', 'caret_blink', 'multiline', 'action', 'arrowkeys'}
+def input_node(n, p, scr):
+    """`input value X` / `input default "..."`: a text field the player fills with the on-screen keyboard. Its
+    InputValue lives in a hidden screen variable (made once per show, so Enable / Toggle find the same object)"""
+    CUR.setdefault('ninput', 0); CUR['ninput'] += 1; k = CUR['ninput']
+    val = p.get('value'); focus = 0
+    if val is None:                    # plain input: its text in a screen variable, Enter returns it (call screen)
+        tv = '__input_text%d' % k
+        CUR['locals'][tv] = mangle(scr, tv); CUR['defaults'].append((tv, p.get('default', '""')))
+        val = 'VariableInputValue(%r, returnable=True)' % CUR['locals'][tv]; focus = 1
+        if 'changed' in p: U('input changed=', p['changed'])
+    try: t = ast.parse(val, mode='eval').body
+    except SyntaxError: U('input value', val); return
+    if isinstance(t, ast.Call):        # an inline InputValue(...): one object per show
+        if not any(k_.arg == 'default' and isinstance(k_.value, ast.Constant) and not k_.value.value for k_ in t.keywords) and focus == 0:
+            focus = 1
+        hv = '__input_value%d' % k
+        CUR['locals'][hv] = mangle(scr, hv); CUR['defaults'].append((hv, ast.unparse(Rename().visit(t))))
+        val = hv
+    n['text'] = expr(val)
+    n['repeat'] = focus
+    ln = try_sval(p.get('length', 'None'))
+    n['key'] = ln if isinstance(ln, int) and ln > 0 else 0
+    al, ex = try_sval(p.get('allow', 'None')), try_sval(p.get('exclude', 'None'))
+    n['idle'] = cv.G.s(al) if isinstance(al, str) else -1
+    n['hover'] = cv.G.s(ex) if isinstance(ex, str) else -1
+    CUR['nfocus'] += 1
+
+def cond_actions(kids, props):
+    """`if c:` / `else:` blocks of property lines inside a button (action / selected / sensitive per branch) ->
+    one If(...) action; the blocks are removed from the child lines"""
+    out = []; i = 0
+    while i < len(kids):
+        k = kids[i]; t = k.text.strip()
+        if not re.match(r'if\b', t) or not k.kids:
+            out.append(k); i += 1; continue
+        chain = [(t[2:].rstrip(':').strip(), k)]; j = i + 1
+        while j < len(kids) and re.match(r'(elif\b|else\s*:)', kids[j].text.strip()):
+            tt = kids[j].text.strip()
+            chain.append((tt[4:].rstrip(':').strip() if tt.startswith('elif') else None, kids[j])); j += 1
+        def only_props(b): return all(lex(x.text) and PROP_RE.match(lex(x.text)[0][1].rstrip(':')) and not x.kids for x in b.kids)
+        if not all(only_props(b) for _, b in chain):
+            out.append(k); i += 1; continue
+        acts = []
+        for c, b in chain:
+            a = [v for kk, v in props_of_lines(b.kids) if kk in ('action', 'clicked')]
+            acts.append((c, a[0] if a else 'NullAction()'))
+        if any(a != 'NullAction()' for _, a in acts):
+            src = acts[-1][1] if acts[-1][0] is None else 'NullAction()'
+            for c, a in reversed(acts[:-1] if acts[-1][0] is None else acts):
+                src = 'If(%s, true=%s, false=%s)' % (c, a, src)
+            props.append(('action', src))
+        i = j
+    return out
+
+def props_of_lines(lines):
+    out = []
+    for x in lines: out += props_of(lex(x.text))
+    return out
 
 def bar_value(n, val):
     val = re.sub(r'\s*\(\s*', '(', val.strip(), count=1)
@@ -542,11 +692,21 @@ def bar_value(n, val):
 
 # ----------------------------------------------------------------------------------------------- actions
 def actions(src):
-    try: tree = ast.parse(src.strip(), mode='eval').body
+    try: tree = Rename().visit(ast.parse(src.strip(), mode='eval')).body
     except SyntaxError: U('action syntax', src); return 0
     lst = []
     act_node(tree, lst)
     return act_list(lst)
+
+def useful_screen(sid):
+    """a menu screen with at least one button that does something besides closing (a language picker whose
+    Language() actions can't run is not worth opening: the button that opens it is shown disabled)"""
+    def does(n):
+        if n['type'] not in (T['TEXTBUTTON'], T['IMAGEBUTTON'], T['BUTTON'], T['HOTSPOT']) or not n['action']: return False
+        k = ACT[n['action']]
+        return any(ACT[n['action'] + 1 + 4 * i] not in (A['RETURN'], A['HIDE'], A['NULL']) for i in range(k))
+    root = DEFS.get(sid, {}).get('root')
+    return True if root is None else n_has(root, does)       # (still being compiled: a screen opening itself)
 
 def act_list(lst):
     if not lst or all(a[0] == A['NULL'] for a in lst): return 0      # nothing to do: not focusable
@@ -592,7 +752,10 @@ def act_node(n, out):
             out.append((A['SETVAR'], cv.var_id(obj + '.' + name), expr(src(a[2])) if len(a) > 2 else 0)); return
         name = try_sval(src(a[0]))
         if not isinstance(name, str): U(fn + ' name', src(n)); return
-        out.append((A['SETVAR'], var_of(name) if fn != 'SetVariable' else cv.var_id(name), expr(src(a[1]))))
+        vids = [var_of(name) if fn != 'SetVariable' else cv.var_id(name)]
+        if fn != 'SetVariable' and CODE_MODE[0]: vids = screen_vars(name) or vids
+        e_ = expr(src(a[1]))
+        for vid in vids: out.append((A['SETVAR'], vid, e_))
     elif fn in ('ToggleVariable', 'ToggleScreenVariable', 'ToggleLocalVariable', 'ToggleField') and a:
         if fn == 'ToggleField':
             name = try_sval(src(a[1])) if len(a) > 1 else None
@@ -601,8 +764,14 @@ def act_node(n, out):
             return
         name = try_sval(src(a[0]))
         if not isinstance(name, str): U(fn + ' name', src(n)); return
-        if len(a) > 1: U(fn + ' with values (bool toggle)', src(n))
-        out.append((A['TOGGLE'], var_of(name) if fn != 'ToggleVariable' else cv.var_id(name)))
+        tv = a[1] if len(a) > 1 else kw.get('true_value'); fv_ = a[2] if len(a) > 2 else kw.get('false_value')
+        vids = [var_of(name) if fn != 'ToggleVariable' else cv.var_id(name)]
+        if fn != 'ToggleVariable' and CODE_MODE[0]: vids = screen_vars(name) or vids
+        for vid in vids:
+            if tv is not None: out.append((A['TOGGLE'], vid, expr(src(tv)) + 1, expr(src(fv_) if fv_ is not None else 'None') + 1))
+            else: out.append((A['TOGGLE'], vid))
+    elif fn == 'Hide' and not a:                         # Hide(): the screen the action came from
+        out.append((A['HIDE'], -1))
     elif fn in ('Show', 'ShowTransient', 'Hide', 'ToggleScreen') and a:
         name = try_sval(src(a[0]))
         if not isinstance(name, str): U(fn + ' expression', src(n)); return
@@ -634,10 +803,13 @@ def act_node(n, out):
     elif fn == 'ShowMenu':
         name = try_sval(src(a[0])) if a else 'save'
         if name in MENUS: out.append((A['SHOWMENU'], MENUS[name]))
-        elif name in SCREENS and DEFS.get(screen_id(name), {}).get('flags', 0) & F_OK: out.append((A['SHOW'], screen_id(name), 0))
+        elif name in SCREENS and DEFS.get(screen_id(name), {}).get('flags', 0) & F_OK and useful_screen(screen_id(name)):
+            out.append((A['SHOW'], screen_id(name), 0))
         else: U('ShowMenu ' + str(name), src(n))
     elif fn == 'MainMenu': out.append((A['MAINMENU'],))
     elif fn == 'Quit': out.append((A['QUIT'],))
+    elif (fn in cv.G.pyclasses or fn == 'Function' or fn.split('.')[-1] in cv.PY.game_methods()) and cv.PY.action_sub(n) is not None:
+        out.append((A['CODE'], cv.PY.LAST_SUB[0]))
     elif fn in ('NullAction', 'Notify', 'With', 'Function', 'OpenURL', 'Help', 'Rollback', 'RollForward', 'Skip',
                 'SetMixer', 'Preference', 'Confirm', 'Language', 'FileSave', 'FileLoad', 'FileAction', 'QuickSave',
                 'QuickLoad', 'HideInterface', 'Screenshot', 'Scroll', 'SelectedIf', 'SensitiveIf', 'renpy.restart_interaction'):
@@ -733,7 +905,8 @@ def stmt(kw, toks, t):
         name = m.group(1); rest = m.group(3) or ''
         if 'with' in rest.split(): cv.unsup('screen transition ignored', t)
         args, kwargs = call_args(m.group(2) or '()')
-        return emit(kw, name, args, kwargs, t)
+        ol = re.search(r'\bonlayer\s+(\w+)', rest)
+        return emit(kw, name, args, kwargs, t, ol.group(1) if ol else None)
     if kw == '$' and re.search(r'renpy\.(call|show|hide)_screen\(', t):
         m = re.match(r'\$\s*(?:([\w.]+)\s*=\s*)?renpy\.(call|show|hide)_screen\((.*)\)\s*$', t.strip())
         if not m: cv.unsup('renpy.*_screen form', t); return False
@@ -741,8 +914,9 @@ def stmt(kw, toks, t):
         if not a: cv.unsup('renpy.*_screen without name', t); return False
         name = try_sval(a[0])
         if not isinstance(name, str): cv.unsup('renpy.*_screen expression', t); return False
+        lay = try_sval(k['_layer']) if '_layer' in k else None
         k = {x: y for x, y in k.items() if not x.startswith('_')}
-        ok = emit(m.group(2), name, a[1:], k, t)
+        ok = emit(m.group(2), name, a[1:], k, t, lay if isinstance(lay, str) else None)
         if m.group(1) and m.group(2) == 'call':
             cv.emit(cv.OP['SET'], cv.var_id(m.group(1)), cv.compile_expr('_return'))
         return ok
@@ -753,8 +927,10 @@ def call_args(src):
     except SyntaxError: return [], {}
     return [ast.unparse(x) for x in c.args], {k.arg: ast.unparse(k.value) for k in c.keywords if k.arg}
 
-def emit(kw, name, args, kwargs, t):
+def emit(kw, name, args, kwargs, t, layer=None):
     mode = {'show': 0, 'call': 1, 'hide': 2}[kw]
+    if mode == 0 and layer and layer != 'screens':     # shown on an image layer: `scene` on that layer removes it
+        mode = 3 | (max(-127, min(127, cv.layer_z(layer))) + 128) << 8     # (older players read any mode >= 3 as show)
     if name not in SCREENS:
         cv.unsup('%s screen: not defined (skipped)' % kw, t); cv.emit(cv.OP['NOP']); return False
     sid = screen_id(name)
@@ -787,7 +963,7 @@ def build(out):
     # size (game menu text size x scale >= TEXT_MENU_MIN px, our font never goes below FONT_MIN_UI anyway, so the
     # layout keeps its proportions); --set builtin_menus=1 forces the built-in title
     tsize = cv.gui_val('button_text_size') or cv.gui_val('interface_text_size') or 22 * cv.G.screen_h / 720
-    readable = isinstance(tsize, (int, float)) and tsize * geom()[0] >= float(os.environ.get('TEXT_MENU_MIN', 10))
+    readable = isinstance(tsize, (int, float)) and tsize * geom()[0] >= float(os.environ.get('TEXT_MENU_MIN', 8))
     if 'main_menu' in SCREENS and str(cv.G.overrides.get('builtin_menus', '0')) in ('0', 'False') and (graphical_src('main_menu') or readable):
         sid = screen_id('main_menu'); d = DEFS[sid]
         graphical = n_has(d['root'], lambda n: n['type'] in (T['IMAGEBUTTON'], T['IMAGEMAP'], T['HOTSPOT']) or
@@ -818,3 +994,28 @@ def build(out):
                                        ', focusable' if d['flags'] & F_FOCUS else '', ', modal' if d['flags'] & F_MODAL else ''))
         for k, v in list(d.get('why', {}).items())[:6]: rep.append('      - %s: %s' % (k, v))
     return rep
+
+# ---- screen actions built in game code (renpy.run(SetScreenVariable(...)), pycompile.run_actions)
+CODE_MODE = [False]
+CODE_ACTIONS = {'Jump', 'Call', 'Return', 'SetVariable', 'SetScreenVariable', 'SetLocalVariable', 'SetField', 'ToggleVariable',
+                'ToggleScreenVariable', 'ToggleLocalVariable', 'ToggleField', 'Show', 'ShowTransient', 'Hide', 'ToggleScreen',
+                'If', 'Play', 'Queue', 'Stop', 'Start', 'ShowMenu', 'MainMenu', 'Quit', 'NullAction', 'Notify', 'With',
+                'SelectedIf', 'SensitiveIf'}
+def screen_vars(name):
+    """every screen's local of that name (game code does not know which screen is current)"""
+    out = []
+    for scr, (params, ln) in SCREENS.items():
+        if any(re.match(r'default\s+%s\s*=' % re.escape(name), k.text) for k in cv.walk(ln.kids)) or \
+                re.search(r'(?:^|[(,\s])%s\s*(?:=|,|\))' % re.escape(name), params or ''):
+            out.append(cv.var_id(mangle(scr, name)))
+    return out
+def code_actions(call):
+    """an action expression from game code -> ACT offset (None when nothing runs)"""
+    global CUR
+    saved = CUR; CUR = dict(saved) if saved else dict(locals={}, defaults=[], ms=set(), nfocus=0)
+    CODE_MODE[0] = True
+    try:
+        lst = []; act_node(call, lst)
+        return act_list(lst) or None
+    finally:
+        CODE_MODE[0] = False; CUR = saved
