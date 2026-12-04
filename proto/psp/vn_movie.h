@@ -12,4 +12,7 @@ void vn_movie_close(void);
 void vn_movie_stop(void);    /* asynchronous close (reaped by vn_movie_poll, or by the next open/close) */
 void vn_movie_poll(void);
 void vn_movie_release_buffers(void);
+int vn_movie_unload(void);          /* idle: free the decoder's user memory (sceMpegFinish + MPEGBASE); 1 = freed */
+unsigned vn_movie_need_kb(void);    /* user memory a movie start takes (measured, else a guess) */
+int vn_movie_loaded(void);
 #endif

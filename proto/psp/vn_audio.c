@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "vn_audio.h"
+#include "lastrun.h"
+#include "vn_mem.h"
 
 #define BLOCK 1024
 #define RATE 44100
@@ -55,7 +57,7 @@ typedef struct {
 	volatile unsigned rate_live;       /* rate of the data in the ring */
 	unsigned pos_frac;                 /* output resampler position (16.16) */
 	SceUID th;
-	int logged; char dbg[96]; volatile const char *dstep; volatile unsigned nreq, nopen, ndec; char hist[64];
+	int logged, logged_mem; char dbg[96]; volatile const char *dstep; volatile unsigned nreq, nopen, ndec; char hist[64];
 } Stream;
 
 static unsigned char __attribute__((aligned(64))) mbuf0[64 * 1024], mbuf1[32 * 1024];
@@ -149,11 +151,13 @@ static int s_open(Stream *s, int at) {
 	a.mp3StreamStart = at; a.mp3StreamEnd = s->end;
 	a.mp3Buf = s->mp3buf; a.mp3BufSize = s->mp3size;
 	a.pcmBuf = (SceUChar8 *)s->pcmbuf; a.pcmBufSize = s->pcmsize;
+	unsigned m0 = (unsigned)sceKernelTotalFreeMemSize() / 1024;
 	s->h = sceMp3ReserveMp3Handle(&a);
 	if (s->h < 0) { snprintf(status, sizeof status, "%s: reserve %08x", s->name, s->h); snprintf(s->dbg, sizeof s->dbg, "%s", status); s->h = -1; s_close(s); return -1; }
 	fill(s);
 	int r = sceMp3Init(s->h);
 	if (r < 0) { snprintf(status, sizeof status, "%s: sceMp3Init %08x", s->name, r); snprintf(s->dbg, sizeof s->dbg, "%s", status); s_close(s); return -1; }
+	if (s->nopen <= 2 && !s->logged_mem) { s->logged_mem = 1; unsigned f1 = (unsigned)sceKernelTotalFreeMemSize() / 1024; lr_printf("audio", "%s first handle d_kb=%+d free_kb=%u", s->name, (int)f1 - (int)m0, f1); }
 	sceMp3SetLoopNum(s->h, 0);         /* the playlist loops, not the handle */
 	s->ch = sceMp3GetMp3ChannelNum(s->h); if (s->ch < 1) s->ch = 2;
 	s->rate = sceMp3GetSamplingRate(s->h); if (s->rate <= 0) s->rate = RATE;
@@ -195,6 +199,10 @@ static int decoder_main(SceSize args, void *argp) {
 		}
 		if (rgen != vn_resume_gen) {
 			rgen = vn_resume_gen;
+			/* the sleep came before this thread saw vn_suspending (it was waiting / decoding): its file and sceMp3
+			 * handle died with the sleep but are still "open" here -> the ring drained ~1 s, then silence
+			 * (HW 2026-12-04, voice line). Reopen at the position reached, like a seen suspend. */
+			if (resume_at < 0 && s->h >= 0) { resume_at = s_position(s); s_close(s); }
 			if (resume_at >= 0 && s->playing) {
 				vn_audio_stats.reopens++;
 				if (s_open(s, resume_at) < 0) { s->idx = 0; if (s_open(s, 0) < 0) s->playing = 0; }
@@ -254,7 +262,7 @@ static int decoder_main(SceSize args, void *argp) {
 			if (s_open(s, 0) < 0) s->playing = 0;
 			continue;
 		}
-		if (dump_blocks && dump_fd[s == &S[1]] >= 0) sceIoWrite(dump_fd[s == &S[1]], pcm, bytes);
+		if (dump_blocks && dump_fd[s == &S[1]] >= 0 && lr_io_lock(100000)) { lr_guarded_write(dump_fd[s == &S[1]], pcm, bytes, 1 << 16, 64 << 20, "audio dump"); lr_io_unlock(); }
 		if (vn_audio_stats.decoded == 0 || (s == &S[1] && !s->logged)) { s->logged = 1; snprintf(s->dbg, sizeof s->dbg, "%s: %d Hz ch=%d bytes=%d first decode", s->name, s->rate, s->ch, bytes); }
 		/* sceMp3Decode always returns interleaved 16-bit STEREO, also for mono files (mono read as mono played
 		 * every voice line at half speed with L/R samples interleaved: the "scrambled" voice) */
@@ -332,7 +340,7 @@ static int output_main(SceSize args, void *argp) {
 		for (int i = 0; i < BLOCK * 2; i++) o[i] = sat(mix[i]);
 		vn_audio_stats.blocks++;
 		if (dump_blocks) {
-			if (dump_fd[2] >= 0) sceIoWrite(dump_fd[2], o, BLOCK * 4);
+			if (dump_fd[2] >= 0 && lr_io_lock(100000)) { lr_guarded_write(dump_fd[2], o, BLOCK * 4, 1 << 16, 64 << 20, "audio dump"); lr_io_unlock(); }
 			if (--dump_blocks == 0) for (int i = 0; i < 3; i++) if (dump_fd[i] >= 0) { sceIoClose(dump_fd[i]); dump_fd[i] = -1; }
 		}
 		sceAudioSRCOutputBlocking(PSP_AUDIO_VOLUME_MAX, o);
@@ -355,15 +363,19 @@ static void s_init(Stream *s, const char *name, unsigned char *mb, int ms, short
 
 int vn_audio_init(void) {
 	int r = sceUtilityLoadModule(PSP_MODULE_AV_AVCODEC);
+	vm_note(r == (int)0x80020139 ? "avcodec (already loaded)" : "avcodec");
 	if (r < 0 && r != (int)0x80020139) { snprintf(status, sizeof status, "avcodec %08x", r); return -1; }
 	r = sceUtilityLoadModule(PSP_MODULE_AV_MP3);
+	vm_note(r == (int)0x80020139 ? "mp3 module (already loaded)" : "mp3 module");
 	if (r < 0 && r != (int)0x80020139) { snprintf(status, sizeof status, "mp3 module %08x", r); return -1; }
 	if ((r = sceMp3InitResource()) < 0) { snprintf(status, sizeof status, "sceMp3InitResource %08x", r); return -1; }
+	vm_note("sceMp3InitResource");
 	/* decoders above the main thread (0x20): file reads for audio win over image loading */
 	s_init(&S[0], "music", mbuf0, sizeof mbuf0, pbuf0, sizeof pbuf0, ring0, RATE * 2, 0x16);
 	s_init(&S[1], "voice", mbuf1, sizeof mbuf1, pbuf1, sizeof pbuf1, ring1, 22050 * 2, 0x17);
 	out_th = sceKernelCreateThread("vn audio out", output_main, 0x12, 0x4000, PSP_THREAD_ATTR_USER, NULL);
 	if (out_th >= 0) sceKernelStartThread(out_th, 0, NULL);
+	vm_note("audio threads");
 	ready = 1;
 	snprintf(status, sizeof status, "audio ready");
 	return 0;
@@ -411,3 +423,4 @@ const char *vn_audio_debug(int k) {
 	snprintf(b[k & 1], sizeof b[0], "%s [step=%s req=%u open=%u dec=%u h=%d playing=%d reqs=%s]", s->dbg, s->dstep ? s->dstep : "-", s->nreq, s->nopen, s->ndec, s->h, s->playing, s->hist);
 	return b[k & 1];
 }
+int vn_voice_opens(void) { return ready ? (int)S[1].nopen : 0; }

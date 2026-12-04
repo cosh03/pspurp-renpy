@@ -21,4 +21,5 @@ const char *vn_audio_status(void);
 void vn_audio_shutdown(void);
 void vn_audio_dump(const char *dir, unsigned seconds);   /* debug: raw PCM of each stream + the mix */
 const char *vn_audio_debug(int stream);
+int vn_voice_opens(void);
 #endif

@@ -25,13 +25,18 @@
 #include "lastrun.h"
 #include "pspurp_flip.h"
 #include "pspurp_remote.h"
+#include "vn_mem.h"
 
 PSP_MODULE_INFO("PSPURPRenPy", 0, 1, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(-1024);
-PSP_HEAP_THRESHOLD_SIZE_KB(3072);   /* this PSPSDK ignores a negative heap size: the heap is the largest free block minus
-                                     * this threshold (default ~1 MB). 3 MB stay outside it: thread stacks, audio / video
-                                     * and the PSPURP HOME menu's 272 KB overlay (STP: HOME went to the XMB dialog) */
+PSP_HEAP_THRESHOLD_SIZE_KB(4096);   /* this PSPSDK ignores a negative heap size: the heap is the largest free block minus
+                                     * this threshold (default ~1 MB). 4 MB stay outside it: thread stacks, audio / video,
+                                     * the PSPURP HOME menu's 272 KB overlay (STP: HOME went to the XMB dialog) and the
+                                     * Memory Stick driver, which froze the card below ~1 MB free (HW 2026-12-04). Heap
+                                     * memory never goes back to the system (one partition block), so this is the only
+                                     * place the textures' share can be given to it: 3 MB left sessions at 2283 KB free
+                                     * after init; the heap (46 MB on a 64 MB PSP) has far more room than STP's 24 MB peak */
 
 #ifndef VN_VERSION
 #define VN_VERSION "proto"
@@ -45,6 +50,46 @@ PSP_HEAP_THRESHOLD_SIZE_KB(3072);   /* this PSPSDK ignores a negative heap size:
 /* ------------------------------------------------------------------------------------------------ globals */
 static volatile int exit_requested;
 static int debug_flags;
+/* ---- memory floors (HW 2026-12-04: with ~1 MB of user memory free STP froze within 20 s and the card lost ALL its
+ * free space as one lost cluster chain; with 2.2 MB it ran clean; every earlier freeze started at 2283 KB).
+ * Below MEM_SOFT the player gives back the user memory it holds outside the heap (the 256 KB reserve held from boot,
+ * the idle movie decoder: sceMpegFinish + MPEGBASE) and logs what that freed; a movie starts only when what it takes
+ * (measured at the first open) leaves free memory above MEM_CRIT. Only below MEM_CRIT, after that freeing, does it
+ * refuse: no voice line or movie start, no background load, no card write (log lines go to stdout; saves, prefs and
+ * persistent.bin wait in RAM and are written once memory is back, a save shows "Not saved - low memory").
+ * Each floor clears MEM_HYST above itself. Textures live in the libc heap, which never returns memory to the
+ * system: evicting them cannot raise free user memory (the heap's share is set by PSP_HEAP_THRESHOLD_SIZE_KB). */
+#define MEM_SOFT_KB 1536
+#define MEM_CRIT_KB 1024
+#define MEM_HYST_KB 128
+#define MEM_RESERVE_KB 256
+static volatile int mem_low_flag, mem_soft_flag;           /* below MEM_CRIT / below MEM_SOFT */
+static unsigned mem_checked_ms, mem_low_count, mem_soft_count;
+static SceUID mem_reserve = -1;
+#define MEMHOLD_MAX 1024
+static SceUID memhold[MEMHOLD_MAX]; static int memhold_n; static unsigned memhold_until;   /* debug: memfree.txt */
+static unsigned now_ms(void);
+static void mem_free_own(unsigned fk);
+static int mem_low(void) {               /* main thread only (it may close the movie decoder) */
+	unsigned t = now_ms();
+	if (t - mem_checked_ms >= 250 || !mem_checked_ms) {
+		mem_checked_ms = t | 1;
+		unsigned fk = vm_free_kb();
+		int soft = fk < (mem_soft_flag ? MEM_SOFT_KB + MEM_HYST_KB : MEM_SOFT_KB);
+		if (soft) { if (!mem_soft_flag) mem_soft_count++; mem_soft_flag = 1; mem_free_own(fk); fk = vm_free_kb(); }
+		else mem_soft_flag = 0;
+		int low = fk < (mem_low_flag ? MEM_CRIT_KB + MEM_HYST_KB : MEM_CRIT_KB);
+		if (low != mem_low_flag) {
+			char m[64]; snprintf(m, sizeof m, "free_kb=%u", fk);
+			lr_tty_line(low ? "memory CRITICAL: no voice/movie starts, no card writes, " : "memory back above the critical floor, ", m);
+			if (low) mem_low_count++;
+			mem_low_flag = low;
+			if (!low) lr_printf("mem", "critical floor cleared free_kb=%u (lows=%u)", fk, mem_low_count);
+		}
+	}
+	return mem_low_flag;
+}
+static int mem_ok_gate(void) { return !mem_low_flag; }      /* for lastrun.c (no clock call from other threads) */
 static char own_dir[256] = "ms0:/PSP/GAME/RENPY", game_dir[256], return_path[256];
 static unsigned int __attribute__((aligned(64))) gu_list[128 * 1024];
 static PspurpFlip flip;
@@ -471,7 +516,7 @@ static void loader_collect(void) {       /* adopt finished preloads when they fi
 	}
 }
 static int loader_request(int file) {
-	if (lq_sema < 0 || find_tex(file) || loader_busy(file) >= 0) return 0;
+	if (lq_sema < 0 || find_tex(file) || loader_busy(file) >= 0 || mem_low()) return 0;
 	if (tex_bytes + tex_need(file) > tex_budget) return 0;
 	for (int i = 0; i < LQN; i++) if (!lq_state[i]) { lq_file[i] = file; lq_state[i] = 1; sceKernelSignalSema(lq_sema, 1); return 1; }
 	return 0;
@@ -810,6 +855,18 @@ static void draw_tex(Tex *tx, float x, float y, float sc, unsigned color) { draw
 
 /* ---- movies: one sceMpeg decoder (vn_movie.c); the file drawn this frame is the one that plays */
 static int movie_want = -1, movie_active = -1, movie_idle, movie_clip, movie_gen;
+/* below MEM_SOFT (mem_low): give back the user memory the player holds outside the heap, log what that freed */
+static void mem_free_own(unsigned fk) {
+	static unsigned logged_soft; char what[64] = ""; int n = 0;
+	if (mem_reserve >= 0) { sceKernelFreePartitionMemory(mem_reserve); mem_reserve = -1; n += snprintf(what + n, sizeof what - n, " reserve %d KB", MEM_RESERVE_KB); }
+	if (vn_movie_loaded() && vn_movie_unload())           /* only when no decoder thread exists */ n += snprintf(what + n, sizeof what - n, " movie decoder");
+	if (!n && logged_soft == mem_soft_count) return;          /* nothing (more) to free: one line per dip */
+	logged_soft = mem_soft_count;
+	unsigned f1 = vm_free_kb();
+	char t[160]; snprintf(t, sizeof t, "below %d KB: free_kb=%u, freed%s -> free_kb=%u (%+d KB)", MEM_SOFT_KB, fk, n ? what : " nothing (none held)", f1, (int)f1 - (int)fk);
+	lr_tty_line("mem ", t);
+	if (f1 >= MEM_CRIT_KB) lr_line("mem", t);
+}
 static void blit_frame(void *px, int w, int h, int stride, float x, float y, float dw, float dh, unsigned color) {
 	blit_rgb = 1; blit(px, GU_PSM_8888, w, h, stride, x, y, dw, dh, color, 1); blit_rgb = 0;
 }
@@ -848,6 +905,11 @@ static void movie_sync(void) {         /* after a frame: start / stop the decode
 	if (want == movie_active) { movie_idle = 0; return; }
 	if (want < 0 && ++movie_idle < 3) return;
 	if (movie_active >= 0) { vn_movie_stop(); if (movie_clip) vn_clip_stop(2); movie_clip = 0; movie_active = -1; }
+	if (want >= 0 && (mem_low() || vm_free_kb() < MEM_CRIT_KB + vn_movie_need_kb())) {      /* it would take us below the critical floor */
+		static unsigned nskip; char t[64]; snprintf(t, sizeof t, "free_kb=%u need_kb=%u", vm_free_kb(), vn_movie_need_kb());
+		lr_tty_line("low memory: movie skipped ", t); if (!mem_low_flag && nskip++ < 8) lr_line("mem", t);
+		movie_active = want; movie_idle = 0; return;
+	}
 	if (want >= 0) {
 		MovieRec *m = &movies[movie_idx(want)];
 		char path[320]; data_path(str[files[want].path], path, sizeof path);
@@ -1303,6 +1365,7 @@ static void stream_files(int stream, int kind, const int *f, int n, int fi, int 
 	if (debug_flags & 128) for (int i = 0; i < n; i++) lr_printf("audioreq", "stream=%d kind=%d %s", stream, kind, f[i] >= 0 && f[i] < nfile ? str[files[f[i]].path] : "?");
 	static char paths[16][200]; const char *pp[16]; int k = 0;
 	for (int i = 0; i < n && k < 16; i++) if (f[i] >= 0 && f[i] < nfile) { file_path(f[i], paths[k], 200); pp[k] = paths[k]; k++; }
+	if (stream == VN_VOICE && kind != VN_STOP && mem_low()) { lr_tty_line("low memory: voice line skipped", NULL); return; }
 	if (stream == VN_VOICE) { static unsigned nv; if (nv++ < 6) lr_printf("voicereq", "kind=%d n=%d k=%d %s", kind, n, k, k ? pp[0] : "-"); }
 	vn_stream_request(stream, k ? kind : VN_STOP, pp, k, fi, fo, loop);
 }
@@ -1738,6 +1801,43 @@ static int pos_resolve(const char *nm, int off, unsigned fp, int op, unsigned sb
 	*out = label_pc[li]; return SV_OLDER;
 }
 typedef struct { unsigned char *b; int n, cap, err; } Buf;
+/* Every Memory Stick file this player writes goes through here: one writer at a time with the log (lr_io_lock),
+ * the length checked (lr_guarded_write: <= cap, never at a garbage offset), written to tmp, then renamed over
+ * final (tmp == NULL: written in place). 1 = written. */
+#define CARD_WRITE_CAP (8 << 20)
+/* free clusters as the Memory Stick driver counts them (devctl 0x02425818, as the XMB's free space); -1 = error */
+static int card_free_clusters(void) {
+	struct { unsigned max_clusters, free_clusters, max_sectors, sector_size, sector_count; } di;
+	void *pdi = &di; memset(&di, 0, sizeof di);
+	return sceIoDevctl("ms0:", 0x02425818, &pdi, sizeof pdi, NULL, 0) >= 0 ? (int)di.free_clusters : -1;
+}
+static int card_refused;     /* the last card_write_file was refused (sleep / critical memory), not failed: retry later */
+static int card_write_file(const char *tmp, const char *final, const void *b, int n, int cap, const char *who) {
+	/* diagnostics (lost-free-space freezes): the write is announced with the free count BEFORE it starts (log +
+	 * PSPLink tty), and the free count after it, so the last line before a freeze names the write */
+	card_refused = 1;
+	if (lr_suspended()) return 0;                  /* sleeping: written after the wake (callers retry / stay dirty) */
+	if (mem_low()) { lr_tty_line("low memory: card write deferred: ", who); return 0; }
+	card_refused = 0;
+	int fr0 = card_free_clusters();
+	lr_printf("cardwrite", "%s begin n=%d free=%d", who, n, fr0);
+	lr_tty_line("cardwrite begin ", who);
+	if (!lr_io_lock_who(5000000, who)) { lr_printf("error", "card write skipped (lock busy): %s", who); return 0; }
+	const char *w = tmp ? tmp : final;
+	SceUID f = sceIoOpen(w, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+	int ok = f >= 0 && lr_guarded_write(f, b, n, cap, 0, who) == n;
+	if (f >= 0) sceIoClose(f);
+	if (tmp) {
+		if (ok) { sceIoRemove(final); sceIoRename(tmp, final); }   /* a power loss never leaves a half-written file */
+		else if (f >= 0) sceIoRemove(tmp);
+	}
+	lr_io_unlock();
+	int fr1 = card_free_clusters();
+	lr_tty_line("cardwrite end ", who);
+	lr_printf("cardwrite", "%s end ok=%d free=%d (%+d)", who, ok, fr1, fr0 >= 0 && fr1 >= 0 ? fr1 - fr0 : 0);
+	if (!ok) lr_printf("error", "card write failed: %s (%d bytes, fd %08x)", who, n, (unsigned)f);
+	return ok;
+}
 static void bput(Buf *o, const void *p, int n) {
 	if (o->n + n > o->cap) { int c = o->cap ? o->cap * 2 : 8192; while (c < o->n + n) c *= 2; unsigned char *nb = realloc(o->b, c); if (!nb) { o->err = 1; return; } o->b = nb; o->cap = c; }
 	memcpy(o->b + o->n, p, n); o->n += n;
@@ -1779,6 +1879,9 @@ static void put_graph(Buf *o) {          /* after gx_add() of the roots */
 		for (int k = 0; k < H(gx_list[i])->cnt; k++) put_val(o, H(gx_list[i])->v[k], H(gx_list[i])->f[k]);
 	}
 }
+static struct { unsigned char *b; int n, slot; char path[320], tmp[320]; } pend_save;   /* a save refused for low memory */
+static char notice_txt[48]; static unsigned notice_until;
+static void notice(const char *t) { snprintf(notice_txt, sizeof notice_txt, "%s", t); notice_until = now_ms() + 2500; }
 static int save_game(int slot) {
 	Buf o = { 0 };
 	SaveHdr h; memset(&h, 0, sizeof h);
@@ -1833,12 +1936,12 @@ static int save_game(int slot) {
 	gx_end();
 	bput_i(&o, ndyn); for (int k = 0; k < ndyn; k++) bput_s(&o, str[dyn_sid[k]]);     /* typed text (renpy.input) */
 	char p[320], pt[320]; save_path(slot, p, sizeof p); snprintf(pt, sizeof pt, "%s.tmp", p);
-	int ok = !o.err;
-	if (ok) {
-		SceUID f = sceIoOpen(pt, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-		ok = f >= 0 && sceIoWrite(f, o.b, o.n) == o.n;
-		if (f >= 0) sceIoClose(f);
-		if (ok) { sceIoRemove(p); sceIoRename(pt, p); }           /* a power loss never leaves a half-written save */
+	int ok = !o.err && card_write_file(pt, p, o.b, o.n, CARD_WRITE_CAP, "save");
+	if (!ok && !o.err && card_refused) {           /* low memory / sleep: kept in RAM, written when memory is back */
+		free(pend_save.b); pend_save.b = o.b; pend_save.n = o.n; pend_save.slot = slot; o.b = NULL;
+		snprintf(pend_save.path, sizeof pend_save.path, "%s", p); snprintf(pend_save.tmp, sizeof pend_save.tmp, "%s", pt);
+		notice("Not saved - low memory");
+		lr_printf("save", "slot=%d deferred (free_kb=%u)", slot, vm_free_kb());
 	}
 	free(o.b);
 	lr_printf("save", "slot=%d v%d pc=%d at=%s+%d fp=%08x bytes=%d ok=%d", slot, SAVE_VERSION, interact_pc, h.where, h.off, h.fp, o.n, ok);
@@ -2083,10 +2186,26 @@ static void prefs_load(void) {
 	free(b);
 	apply_volumes();
 }
+static int prefs_dirty;
 static void prefs_save(void) {
 	char p[320]; snprintf(p, sizeof p, "%s/prefs.bin", save_dir);
-	SceUID f = sceIoOpen(p, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-	if (f >= 0) { sceIoWrite(f, &prefs, sizeof prefs); sceIoClose(f); }
+	prefs_dirty = !card_write_file(NULL, p, &prefs, sizeof prefs, sizeof prefs, "prefs") && card_refused;
+}
+/* writes held back by the critical memory floor (or a sleep), retried from the main loop once memory is back */
+static void deferred_writes(void) {
+	if (!pend_save.b && !prefs_dirty) return;
+	static unsigned tried; unsigned t = now_ms();
+	if (t - tried < 1000 || mem_low() || lr_suspended()) return;
+	tried = t;
+	if (pend_save.b) {
+		int ok = card_write_file(pend_save.tmp, pend_save.path, pend_save.b, pend_save.n, CARD_WRITE_CAP, "save (deferred)");
+		if (ok || !card_refused) {
+			lr_printf("save", "slot=%d deferred write ok=%d", pend_save.slot, ok);
+			notice(ok ? "Saved" : "Save failed");
+			free(pend_save.b); pend_save.b = NULL;
+		}
+	}
+	if (prefs_dirty) prefs_save();
 }
 static void list_add(const char *t, int v) { if (list.n < 16) { snprintf(list.buf[list.n], LISTBUF, "%s", t); list.text[list.n] = list.buf[list.n]; list.val[list.n] = v; list.n++; } }
 static void list_reset(int top) { list.n = 0; list.sel = 0; list.top = top; }
@@ -2632,6 +2751,11 @@ static void render(void) {
 		draw_list();
 	}
 	if (state == ST_HISTORY) draw_history();
+	if (notice_until && (int)(notice_until - now_ms()) > 0) {   /* "Not saved - low memory" / "Saved" */
+		int w = text_w(&fonts[FU], notice_txt, NULL), h = LH(FU);
+		fill_rect(SCR_W - w - 18, 4, w + 12, h + 6, 0xC0000000);
+		draw_text(FU, SCR_W - w - 12, 7, notice_txt, NULL, 0xFFFFFFFF, 1);
+	} else notice_until = 0;
 	sceGuFinish(); sceGuSync(0, 0);
 	pspurp_flip_present(&flip, buf);
 	movie_sync();
@@ -2677,16 +2801,13 @@ static void pers_save(void) {         /* RPS2: object table, then (name, value) 
 	pers_dirty = 0;
 	Buf o = { 0 };
 	bput(&o, "RPS2", 4);
-	if (!gx_begin()) return;
+	if (!gx_begin()) { free(o.b); return; }
 	for (int i = 0; i < nvar; i++) if (is_pers[i]) gx_add(vars[i], var_str[i]);
 	put_graph(&o);
 	for (int i = 0; i < nvar; i++) if (is_pers[i]) { bput_s(&o, str[var_name[i]]); put_val(&o, vars[i], var_str[i]); }
 	gx_end();
-	SceUID f = o.err ? -1 : sceIoOpen(pt, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-	if (f >= 0) {
-		int ok = sceIoWrite(f, o.b, o.n) == o.n; sceIoClose(f);
-		if (ok) { sceIoRemove(p); sceIoRename(pt, p); }      /* a power loss never leaves a half-written file */
-	}
+	if (!o.err) { if (!card_write_file(pt, p, o.b, o.n, CARD_WRITE_CAP, "persistent") && (lr_suspended() || mem_low_flag)) pers_dirty = 1; }
+	else lr_printf("error", "persistent.bin not written (%d bytes, out of memory)", o.n);
 	free(o.b);
 }
 static void pers_load(void) {
@@ -2743,6 +2864,34 @@ static int watchdog_main(SceSize a, void *b) {
 		snprintf(c, sizeof c, "%s+%d state=%d screen=%s movie=%s", li >= 0 ? str[label_name[li]] : "-", li >= 0 ? at - label_pc[li] : at, state,
 		         ss >= 0 && ss < nscr ? str[sdefs[ss].name] : "-", cf >= 0 && cf < nfile ? str[files[cf].path] : "-");
 		if (strcmp(c, prev_crumb)) { lr_line("crumb", c); snprintf(prev_crumb, sizeof prev_crumb, "%s", c); }
+		{	/* user memory: a line whenever it moved >= 16 KB (with what was going on), every ~minute otherwise; the
+			 * module + thread lists at a module count change and after the first voice line / movie (what takes the
+			 * 900 KB some sessions lose during init, and the ~770 KB that goes later) */
+			static unsigned n_mem, last_kb, low_seen; static int mods = -1, seen_voice, seen_movie;
+			unsigned fk = vm_free_kb(); int dk = last_kb ? (int)fk - (int)last_kb : 0, mc = vm_module_count();
+			if (!last_kb || dk >= 16 || dk <= -16 || (n_mem % 20) == 0 || low_seen != mem_low_count) {
+				char t[200]; snprintf(t, sizeof t, "free_kb=%u (%+d) max_kb=%u soft=%d crit=%d lows=%u state=%d movie=%d voice=%d music=%d modules=%d", fk, dk,
+				                      (unsigned)sceKernelMaxFreeMemSize() / 1024, mem_soft_flag, mem_low_flag, mem_low_count, state, movie_active >= 0,
+				                      vn_stream_playing(VN_VOICE), vn_stream_playing(VN_MUSIC), mc);
+				lr_tty_line("mem ", t); lr_line("mem", t);       /* the card line is gated below MEM_CRIT */
+				low_seen = mem_low_count; last_kb = fk;
+			}
+			if (mods >= 0 && mc != mods) vm_list("module count changed");
+			if (!seen_voice && vn_voice_opens() > 0) { seen_voice = 1; vm_list("after the first voice line"); }
+			if (!seen_movie && vn_movie_stats.opens > 0) { seen_movie = 1; vm_list("after the first movie"); }
+			mods = mc; n_mem++;
+		}
+		{	/* the card's free clusters (driver count, devctl: read only) whenever it changes, so a run shows when the
+			 * free space vanishes relative to a freeze (lost-free-space bug); also on the PSPLink tty */
+			static int last_free = -2; int fr = mem_low_flag ? last_free : card_free_clusters();
+			if (fr != last_free) {
+				int big = last_free >= 0 && fr >= 0 && last_free - fr > 64;     /* > 2 MB at once */
+				char t[112]; snprintf(t, sizeof t, "%sfree=%d (%+d) frame=%u", big ? "cardfree DROP " : "", fr, last_free >= 0 && fr >= 0 ? fr - last_free : 0, frame_no);
+				lr_line(big ? "warn" : "cardfree", t);
+				lr_tty_line("cardfree ", t);
+				last_free = fr;
+			}
+		}
 		if (frame_no == last) { if (!stuck++) lr_printf("watchdog", "main thread not drawing (where=%d %s)", wd_where, c); }
 		else stuck = 0;
 		last = frame_no;
@@ -2778,6 +2927,7 @@ static void begin_game(void) {
 	set_state(ST_RUN); run();
 }
 
+static volatile unsigned suspends, resumes;     /* power callback counts */
 static void update(void) {
 	SceCtrlData pad; sceCtrlPeekBufferPositive(&pad, 1);
 	pspurp_remote_apply(&pad);
@@ -2793,7 +2943,17 @@ static void update(void) {
 	skipping = ((pad_now & PSP_CTRL_RTRIGGER) && !(pad_now & PSP_CTRL_LTRIGGER) && in_game) || (autoplay_skip && in_game);
 	if (was_skipping && !skipping) music_pending_tick();
 	music_pending_tick();
-	if (pers_dirty && (state == ST_SAY || state == ST_MENU || state == ST_TITLE || state == ST_END)) pers_save();
+	if ((debug_flags & 16384) && is_pers && pressed(PSP_CTRL_CROSS) && in_game) pers_dirty = 1;   /* debug: rewrite persistent.bin on every Cross */
+	{	/* the PSP's auto display-off / auto-sleep must not hit a voice line or a movie mid-play (HW 2026-12-04: an
+		 * auto-sleep inside STP preceded a lost-free-space freeze); music alone still lets it sleep */
+		static unsigned tick_t; unsigned t = now_ms();
+		if (t - tick_t >= 1000 && (vn_stream_playing(VN_VOICE) || state == ST_MOVIE || cut_file >= 0)) { tick_t = t; scePowerTick(0); }
+		static unsigned seen_s, seen_r;
+		if (suspends != seen_s || resumes != seen_r) { seen_s = suspends; seen_r = resumes; lr_printf("power", "suspends=%u resumes=%u", seen_s, seen_r); }
+	}
+	if (pers_dirty && !mem_low() && (state == ST_SAY || state == ST_MENU || state == ST_TITLE || state == ST_END)) pers_save();
+	mem_low();                                             /* the floors are polled every 250 ms (frees at MEM_SOFT) */
+	deferred_writes();
 	for (int c = 0; c < VN_CLIPS; c++) if (clip_queue[c] >= 0 && !vn_clip_busy(c)) { int f = clip_queue[c]; clip_queue[c] = -1; sound_play(c, f, 0); }
 	if (scr_input()) return;                               /* screen.c: timers, keys, focus */
 	int adv = pressed(PSP_CTRL_CROSS) || skipping;
@@ -2927,10 +3087,16 @@ static void update(void) {
 
 /* ------------------------------------------------------------------------------------------------ boot / exit */
 static int exit_callback(int a, int b, void *c) { exit_requested = 1; return 0; }
-static volatile unsigned suspends;
 static int power_callback(int unknown, int flags, void *arg) {
-	if (flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY)) { if (!vn_suspending) suspends++; vn_suspending = 1; }
-	else if (flags & PSP_POWER_CB_RESUME_COMPLETE) { vn_suspending = 0; vn_resume_gen++; }
+	if (flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY)) {
+		if (!vn_suspending) suspends++;
+		vn_suspending = 1;                       /* audio decoders + movie close their files */
+		lr_suspend(1);                           /* no card write starts, the one in flight finishes, then sync */
+	} else if (flags & PSP_POWER_CB_RESUME_COMPLETE) {
+		lr_suspend(0);
+		vn_suspending = 0; vn_resume_gen++;
+		resumes++;
+	}
 	return 0;
 }
 static int callback_thread(SceSize args, void *argp) {
@@ -2962,12 +3128,21 @@ static void log_stats(const char *when) {
 static void leave(const char *reason) {
 	lr_printf("quit", "requested (%s)", reason);          /* breadcrumbs: a freeze on the way out shows the last step */
 	log_stats("exit");
+	vm_list("exit");
 	if (pers_dirty) pers_save();
 	lr_exit(reason);
 	vn_movie_close();
 	lr_line("quit", "movie closed");
 	vn_audio_shutdown();                                  /* bounded: 0.6 s per thread, then terminated */
 	lr_line("quit", "audio stopped");
+	if (pend_save.b || prefs_dirty) {                     /* held back by the memory floor: last chance, if memory allows */
+		vn_movie_unload(); mem_checked_ms = 0;
+		if (!mem_low()) {
+			if (pend_save.b) card_write_file(pend_save.tmp, pend_save.path, pend_save.b, pend_save.n, CARD_WRITE_CAP, "save (deferred, exit)");
+			if (prefs_dirty) prefs_save();
+		}
+		lr_printf("quit", "deferred writes at exit: free_kb=%u %s", vm_free_kb(), mem_low_flag ? "dropped (memory critical)" : "written");
+	}
 	if (return_path[0]) {
 		static char err[256], tag[48];
 		snprintf(tag, sizeof tag, "pspurp-return=%s", reason);
@@ -3043,6 +3218,8 @@ int main(int argc, char *argv[]) {
 	lr_start(lp, "renpy", VN_VERSION, gname ? gname + 1 : game_dir, game_dir, return_path);
 	unsigned fr = (unsigned)sceKernelTotalFreeMemSize() / 1024;
 	lr_printf("mem", "free_kb=%u max_kb=%u heap_kb=%u", fr, (unsigned)sceKernelMaxFreeMemSize() / 1024, lr_heap_kb_value());
+	vm_list("at start");
+	vm_note("start");
 	unsigned heap_kb = lr_heap_kb_value();
 	tex_budget = heap_kb > 40000 ? 24u << 20 : 6u << 20;          /* 64 MB model: 24 MB of textures (STP peaks at 24 MB heap with 16), 32 MB: 6 MB */
 	{
@@ -3072,22 +3249,46 @@ int main(int argc, char *argv[]) {
 	mem_sample();
 	lr_printf("load", "script_us=%u script_bytes=%u strings=%d code_words=%d font_us=%u atlas=%dx%d heap_kb=%u budget_kb=%u", t1 - t0, script_bytes, nstr, ncode, t2 - t1,
 	          atlas_w, atlas_h, heap_peak / 1024, tex_budget / 1024);
+	vm_note("script+fonts+screens");
 	gu_init();
 	loader_start();
+	vm_note("gu+loader");
 	{ char p[320]; int l; snprintf(p, sizeof p, "%s/debug.txt", game_dir); unsigned char *a = slurp(p, &l); if (a) { debug_flags = atoi((char *)a); free(a); } }
 	if (debug_flags) lr_printf("note", "debug flags %d", debug_flags);
 	if (debug_flags & 1) lr_line("note", "debug: audio off");
 	else if (vn_audio_init() < 0) lr_printf("warn", "audio: %s", vn_audio_status());
+	vm_note("audio");
 	prefs_load();
 	apply_text_size();
 	if (autoplay_ms) prefs.cps = 0;
 	pspurp_remote_set_game("renpy", "renpy");
 	pspurp_remote_start(0);
+	vm_note("remote");
 	lr_milestone("booted");
 	open_title();
 	unsigned last_stats = now_ms();
 	{ SceUID w = sceKernelCreateThread("vn watchdog", watchdog_main, 0x18, 0x2000, PSP_THREAD_ATTR_USER, NULL); if (w >= 0) sceKernelStartThread(w, 0, NULL); }
 	lr_printf("mem", "after_init free_kb=%u max_kb=%u (the HOME menu overlay needs a 272 KB block)", (unsigned)sceKernelTotalFreeMemSize() / 1024, (unsigned)sceKernelMaxFreeMemSize() / 1024);
+	vm_list("after init");
+	{	/* debug (low-memory repro): <game>/memfree.txt = KB of user memory to leave free; the rest is held in 64 KB
+		 * partition blocks for the whole run (the freezing sessions started with 2283 KB free, the clean ones 3180) */
+		char p[320]; int l; snprintf(p, sizeof p, "%s/memfree.txt", game_dir); unsigned char *a = slurp(p, &l);
+		if (a) {     /* "<KB> [seconds]": with seconds, the held memory is given back after that long (recovery test) */
+			unsigned want = (unsigned)atoi((char *)a) * 1024u, held = 0; const char *sp2 = strchr((char *)a, ' ');
+			unsigned secs = sp2 ? (unsigned)atoi(sp2 + 1) : 0; free(a);
+			while (sceKernelTotalFreeMemSize() > want + 65536 && held < (64u << 20) && memhold_n < MEMHOLD_MAX) {
+				SceUID b = sceKernelAllocPartitionMemory(2, "vn memhold", PSP_SMEM_Low, 65536, NULL);
+				if (b < 0) break;
+				memhold[memhold_n++] = b; held += 65536;
+			}
+			if (secs) memhold_until = now_ms() + secs * 1000 + 1;
+			lr_printf("mem", "memfree.txt: held %u KB%s, now free_kb=%u max_kb=%u", held / 1024, secs ? " for a while" : "", (unsigned)sceKernelTotalFreeMemSize() / 1024, (unsigned)sceKernelMaxFreeMemSize() / 1024);
+		}
+	}
+	mem_reserve = sceKernelAllocPartitionMemory(2, "vn reserve", PSP_SMEM_Low, MEM_RESERVE_KB * 1024, NULL);
+	lr_printf("mem", "reserve %d KB %s, floors soft %d KB crit %d KB, free_kb=%u", MEM_RESERVE_KB, mem_reserve >= 0 ? "held" : "FAILED", MEM_SOFT_KB, MEM_CRIT_KB, vm_free_kb());
+	lr_set_gate(mem_ok_gate);
+	mem_low();
 	while (!exit_requested) {
 		wd_where = 0; update();
 		wd_where = 1; loader_collect();
@@ -3096,6 +3297,10 @@ int main(int argc, char *argv[]) {
 		wd_where = 4; render(); wd_where = 5;
 		if (debug_flags & 8) sceDisplayWaitVblankStart(); else pspurp_flip_pace(&flip);
 		if (now_ms() - last_stats > 30000) { last_stats = now_ms(); log_stats("periodic"); }
+		if (memhold_until && (int)(now_ms() - memhold_until) >= 0) {      /* debug: memfree.txt's hold is over */
+			memhold_until = 0; while (memhold_n) sceKernelFreePartitionMemory(memhold[--memhold_n]);
+			lr_tty_line("memfree.txt: held memory given back", NULL);
+		}
 	}
 	leave("quit");
 	return 0;

@@ -130,6 +130,7 @@ static int link_ready(void) {
 }
 
 static void put(const char *path, const char *text) {
+	if (path[0] != 'h' || path[1] != 'o' || path[2] != 's' || path[3] != 't') return;   /* host0: only, never the card */
 	SceUID fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0666);
 	if (fd < 0) return;
 	int n = 0;

@@ -27,12 +27,83 @@ static char lr_buf[2600];
  * The file is also capped (LR_MAX): a log never grows without bound. */
 #define LR_MAX (256 * 1024)
 static SceUID lr_sema = -1;
-static int lr_lock(void) {
-	if (lr_sema < 0) return 1;
-	SceUInt to = 1000000;
-	return sceKernelWaitSema(lr_sema, 1, &to) >= 0;
+/* Who holds the lock and since when: a writer stuck inside the card driver keeps it, and every other thread's line
+ * is then dropped. Each timeout is printed at once to stdout (fd 1: the PSPLink shell / tty, never the card) and
+ * counted; the next line that gets the lock writes "warn=log lock busy ..." with the holder. */
+static volatile const char *lr_holder = "-";
+static volatile unsigned long long lr_holder_t;
+static volatile unsigned lr_dropped, lr_dropped_logged, lr_drop_ms;
+static char lr_drop_holder[24];
+static void lr_tty(const char *a, const char *b, const char *c) {
+	char t[200]; int n = snprintf(t, sizeof t, "[renpy] %s%s%s\n", a, b ? b : "", c ? c : "");
+	if (n > 0) sceIoWrite(1, t, n < (int)sizeof t ? n : (int)sizeof t - 1);
 }
-static void lr_unlock(void) { if (lr_sema >= 0) sceKernelSignalSema(lr_sema, 1); }
+static int lr_lock_us_who(unsigned us, const char *who) {
+	if (lr_sema < 0) return 1;
+	SceUInt to = us;
+	if (sceKernelWaitSema(lr_sema, 1, &to) >= 0) { lr_holder = who; lr_holder_t = sceKernelGetSystemTimeWide(); return 1; }
+	const char *h = (const char *)lr_holder;
+	unsigned ms = (unsigned)((sceKernelGetSystemTimeWide() - lr_holder_t) / 1000ULL);
+	lr_dropped++; lr_drop_ms = ms;
+	snprintf(lr_drop_holder, sizeof lr_drop_holder, "%s", h ? h : "?");
+	char m[64]; snprintf(m, sizeof m, " for %u ms; dropped: ", ms);
+	lr_tty("log lock busy, held by ", lr_drop_holder, m);
+	lr_tty("  (", who, ")");
+	return 0;
+}
+static int lr_lock_us(unsigned us) { return lr_lock_us_who(us, "log"); }
+static volatile int lr_susp;
+static int lr_lock(void) { return lr_susp ? 0 : lr_lock_us(1000000); }
+static void lr_unlock(void) { lr_holder = "-"; if (lr_sema >= 0) sceKernelSignalSema(lr_sema, 1); }
+/* The player's other Memory Stick writes (saves, persistent.bin, prefs.bin) take the same lock: no card write,
+ * rename, remove or sync of this process ever runs beside another (2026-12-04: the 5th card that lost ALL its
+ * free space as one unreferenced cluster chain froze right after a choice, where persistent.bin is rewritten on
+ * the main thread while the loader/watchdog append + sync lastrun.log). */
+/* Sleep (power switch or the PSP's auto-sleep) inside a game: HW 2026-12-04 the card lost all its free space as one
+ * unreferenced chain after an in-game suspend + wake (the player kept writing across it). From the power callback:
+ * lr_suspend(1) takes the card-write lock (waits up to 3 s for a write in flight), syncs and KEEPS the lock while
+ * the PSP sleeps, so no log line, save or persistent.bin write can start; lr_suspend(0) on resume complete gives it
+ * back after a settle delay. Lines that wait meanwhile are dropped (stdout notes it). */
+static volatile int lr_susp_locked;
+static char lr_dev[16];                 /* (defined with lr_sync below) */
+void lr_suspend(int on) {
+	if (on) {
+		if (lr_susp) return;
+		lr_susp = 1;
+		lr_susp_locked = lr_lock_us_who(3000000, "suspend");
+		if (lr_susp_locked && lr_dev[0]) sceIoSync(lr_dev, 0);
+		lr_tty(lr_susp_locked ? "suspend: card writes stopped" : "suspend: card lock busy 3 s, sleeping anyway", NULL, NULL);
+	} else {
+		if (!lr_susp) return;
+		sceKernelDelayThread(500000);        /* the Memory Stick settles after the wake */
+		lr_susp = 0;
+		if (lr_susp_locked) { lr_susp_locked = 0; lr_unlock(); }
+		lr_tty("resume: card writes allowed", NULL, NULL);
+	}
+}
+int lr_suspended(void) { return lr_susp; }
+int lr_io_lock(unsigned timeout_us) { return lr_lock_us(timeout_us); }
+int lr_io_lock_who(unsigned timeout_us, const char *who) { return lr_lock_us_who(timeout_us, who); }
+void lr_tty_line(const char *a, const char *b) { lr_tty(a, b, NULL); }
+void lr_io_unlock(void) { lr_unlock(); }
+
+/* Guarded write: the PSP FAT driver allocates a write's whole extent (from the file position to position+len)
+ * before any data lands, and a chain it can't finish stays allocated and unreferenced: one write with a garbage
+ * length or at a garbage offset eats every free cluster of the card. Refuses len <= 0, len > cap and a file
+ * position outside 0..pos_cap; a refusal is remembered (lr_write_refusals) and logged by the caller's next line.
+ * Caller holds lr_io_lock. Returns the sceIoWrite result, or -1 when refused. */
+static volatile int lr_refused;
+static char lr_refused_why[96];
+int lr_write_refusals(void) { return lr_refused; }
+int lr_guarded_write(SceUID fd, const void *buf, int len, int cap, int pos_cap, const char *who) {
+	int pos = fd >= 0 ? sceIoLseek32(fd, 0, PSP_SEEK_CUR) : -1;
+	if (fd < 0 || !buf || len <= 0 || len > cap || pos < 0 || pos > pos_cap) {
+		lr_refused++;
+		snprintf(lr_refused_why, sizeof lr_refused_why, "%s len=%d pos=%d cap=%d", who ? who : "?", len, pos, cap);
+		return -1;
+	}
+	return sceIoWrite(fd, buf, len);
+}
 
 unsigned lr_tenths(void) {
 	if (!lr_on) return 0;
@@ -52,20 +123,51 @@ static void lr_sync(int force) {
 	lr_synced = t;
 	sceIoSync(lr_dev, 0);
 }
+static int (*lr_gate)(void);
+void lr_set_gate(int (*ok)(void)) { lr_gate = ok; }
+static unsigned lr_gated;
 static void lr_write(const char *s, int n) {   /* caller holds the lock (the sync below runs under it too) */
-	if (!lr_on || n <= 0 || lr_size + n > LR_MAX) return;
-	SceUID fd = sceIoOpen(lr_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
+	if (!lr_on || n <= 0 || n > (int)sizeof lr_buf || lr_size + n > LR_MAX) return;
+	if (lr_gate && !lr_gate()) {     /* the player's memory floor: no card write; the line goes to stdout only */
+		if (!(lr_gated++ & 15)) lr_tty("low memory: log line(s) not written: ", s, NULL);
+		return;
+	}
+	/* No O_APPEND: the end is read and checked first, so a size the driver got wrong can never make this write
+	 * extend the file to a garbage offset (that allocates every cluster in between at once) */
+	SceUID fd = sceIoOpen(lr_path, PSP_O_WRONLY | PSP_O_CREAT, 0777);
 	if (fd >= 0) {
-		sceIoLseek32(fd, 0, PSP_SEEK_END);
-		sceIoWrite(fd, s, n);
+		int end = sceIoLseek32(fd, 0, PSP_SEEK_END);
+		if (end < 0 || end > LR_MAX + 4096) {   /* lastrun.log never passes LR_MAX: logging stops for this run */
+			lr_refused++;
+			snprintf(lr_refused_why, sizeof lr_refused_why, "lastrun end=%d size=%ld", end, lr_size);
+			sceIoClose(fd);
+			lr_on = 0;
+			return;
+		}
+		lr_guarded_write(fd, s, n, (int)sizeof lr_buf, LR_MAX + 4096, "lastrun");
 		sceIoClose(fd);
 	}
 	lr_size += n;
 	lr_sync(0);
 }
 
+static void lr_line_locked(const char *key, const char *value);
+static int lr_refused_logged;
+static void lr_refusal_note(void) {    /* caller holds the lock */
+	if (lr_refused == lr_refused_logged || !lr_on) return;
+	lr_refused_logged = lr_refused;
+	char t[160];
+	snprintf(t, sizeof t, "write refused (%d so far): %s", lr_refused, lr_refused_why);
+	lr_line_locked("error", t);
+}
 static void lr_line_locked(const char *key, const char *value) {
 	if (!lr_on) return;
+	if (lr_refused != lr_refused_logged && strcmp(key, "error")) lr_refusal_note();
+	if (lr_dropped != lr_dropped_logged && strcmp(key, "warn")) {
+		char t[120]; unsigned d = lr_dropped - lr_dropped_logged; lr_dropped_logged = lr_dropped;
+		snprintf(t, sizeof t, "log lock busy: %u line(s) dropped, held by %s for %u ms", d, lr_drop_holder, lr_drop_ms);
+		lr_line_locked("warn", t);
+	}
 	if (!strcmp(key, "error")) lr_err = 1;
 	int n = snprintf(lr_buf, sizeof lr_buf, "%s=", key);
 	const char *v = value ? value : "";

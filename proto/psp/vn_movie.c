@@ -38,13 +38,18 @@ static volatile int step; static volatile unsigned step_t;           /* breadcru
 static unsigned ms(void) { return (unsigned)(sceKernelGetSystemTimeWide() / 1000); }
 static unsigned be32(const unsigned char *p) { return (unsigned)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 
+static unsigned free_kb(void) { return (unsigned)sceKernelTotalFreeMemSize() / 1024; }
+static unsigned open_free_kb, cost_kb;      /* user memory before an open; the most an open took (modules, init, stack) */
 static int modules_up(void) {
 	if (modules) return 1;
+	unsigned f0 = free_kb();
 	int r = sceUtilityLoadModule(PSP_MODULE_AV_AVCODEC);
 	if (r < 0 && r != (int)0x80020139 && r != (int)0x80111102) { lr_printf("movie", "avcodec module %08x", r); return 0; }
 	r = sceUtilityLoadModule(PSP_MODULE_AV_MPEGBASE);
 	if (r < 0 && r != (int)0x80020139 && r != (int)0x80111102) { lr_printf("movie", "mpegbase module %08x", r); return 0; }
-	modules = 1; return 1;
+	modules = 1;
+	{ static int n; if (n++ < 4) lr_printf("movie", "modules loaded d_kb=%+d free_kb=%u", (int)free_kb() - (int)f0, free_kb()); }
+	return 1;
 }
 
 static SceInt32 feed(ScePVoid data, SceInt32 n, ScePVoid param) {
@@ -87,6 +92,7 @@ static int stream_open(void) {
 	next_pack = 0;
 	int r = 0;
 	if (!mpeg_inited && (r = sceMpegInit()) < 0) { lr_printf("movie", "init %08x", r); return -1; }
+	if (!mpeg_inited && vn_movie_stats.opens < 4) lr_printf("movie", "sceMpegInit free_kb=%u", free_kb());
 	mpeg_inited = 1; inited = 1;
 	int rs = sceMpegRingbufferQueryMemSize(RING_PACKETS), cs = sceMpegQueryMemSize(0);
 	if (rs <= 0 || cs <= 0) { lr_printf("movie", "sizes %08x %08x", rs, cs); stream_close(); return -1; }
@@ -149,6 +155,11 @@ static int stream_step(void *dst) {
 static int thread_main(SceSize a, void *b) {
 	(void)a; (void)b;
 	if (stream_open() < 0) { stream_close(); st = VN_MOVIE_FAILED; return 0; }
+	{	/* what this open took from the user partition (module load, sceMpegInit, the es buffer, this stack) */
+		unsigned f = free_kb(), c = open_free_kb > f ? open_free_kb - f : 0;
+		if (c > cost_kb) cost_kb = c;
+		if (vn_movie_stats.opens <= 3) lr_printf("movie", "open took %u KB of user memory, free_kb=%u", c, f);
+	}
 	unsigned start = ms(); int paced = 0;
 	while (!quit) {
 		if ((unsigned long long)paced * ticks >= (unsigned long long)(ms() - start) * 90) { sceKernelDelayThread(2000); continue; }
@@ -206,6 +217,7 @@ int vn_movie_open(const char *path, int loop, unsigned frame_ticks) {
 	memset(frame[0], 0, STRIDE * 272 * 4); memset(frame[1], 0, STRIDE * 272 * 4);   /* never show the previous movie's pictures */
 	sceKernelDcacheWritebackInvalidateRange(frame[0], STRIDE * 272 * 4); sceKernelDcacheWritebackInvalidateRange(frame[1], STRIDE * 272 * 4);
 	write_i = 0; ready = NULL; shown_frame = NULL; quit = 0; finished = 0; st = VN_MOVIE_PLAYING;
+	open_free_kb = free_kb();
 	free_sema = sceKernelCreateSema("vn movie", 0, 1, 2, NULL);
 	th = sceKernelCreateThread("vn movie", thread_main, 0x22, 0x10000, PSP_THREAD_ATTR_USER, NULL);
 	if (free_sema < 0 || th < 0 || sceKernelStartThread(th, 0, NULL) < 0) { lr_line("movie", "thread start failed"); vn_movie_close(); st = VN_MOVIE_FAILED; return -1; }
@@ -243,3 +255,17 @@ void vn_movie_close(void) {
 }
 
 void vn_movie_release_buffers(void) { vn_movie_close(); free(frame[0]); free(frame[1]); frame[0] = frame[1] = NULL; }   /* ring/context stay */
+/* memory floor: with no movie playing, give the user memory of the movie decoder back (sceMpegFinish, the MPEGBASE
+ * module; AVCODEC stays: the audio decoders use it). The next movie loads them again. 1 = something was freed. */
+int vn_movie_unload(void) {
+	if (th >= 0 || closing || disabled || poisoned || !modules) return 0;
+	if (open_) stream_close();
+	if (mpeg_inited) { sceMpegFinish(); mpeg_inited = 0; }
+	int r = sceUtilityUnloadModule(PSP_MODULE_AV_MPEGBASE);
+	modules = 0;
+	lr_printf("movie", "unloaded (mpegbase %08x)", r);
+	return 1;
+}
+/* user memory a movie start needs: what the largest open took, or a guess before the first one */
+unsigned vn_movie_need_kb(void) { return cost_kb ? cost_kb + 32 : modules ? 128 : 512; }
+int vn_movie_loaded(void) { return modules; }

@@ -1,6 +1,6 @@
 # PSPURP Ren'Py-subset player. ./build.sh, or: export PSPDEV=/usr/local/pspdev PATH=$PSPDEV/bin:$PATH; make
 TARGET = renpy
-OBJS = psp/vn.o psp/vn_audio.o psp/vn_movie.o psp/psp_exec.o psp/lastrun.o psp/pspurp_flip.o psp/pspurp_remote.o
+OBJS = psp/vn.o psp/vn_audio.o psp/vn_movie.o psp/vn_mem.o psp/psp_exec.o psp/lastrun.o psp/pspurp_flip.o psp/pspurp_remote.o
 
 OPT ?= -O2 -g
 # make SUSPEND_TEST=1: debug build, L+R+Select = fake sleep/resume (never ship it)
