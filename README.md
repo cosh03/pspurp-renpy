@@ -18,9 +18,10 @@ converts and syncs games for you; this repository is its Ren'Py engine)
    `report.txt` with everything it could not convert.
 2. **Player** (`proto/psp/`): dialogue, choices, the game's own look (fonts, text box, name box), transitions,
    simple ATL, text effects, music / sound / voice, movies, the game's simple screens (menus, imagemaps, timed
-   choices) driven by buttons, saves, history, skip, sleep and resume, Small / Normal / Large text.
+   choices) driven by buttons, an on-screen keyboard when the game asks you to type (a name), saves, history,
+   skip, sleep and resume, Small / Normal / Large text.
 
-What's not there (yet): typing text (`renpy.input`, e.g. a name), Python beyond simple variables, custom
+What's not there (yet): Python beyond simple variables, custom
 displayables, drag and drop, Live2D, 3D. The PSPURP app checks a game before converting and tells you whether it
 works, mostly works, may not work or won't run.
 
