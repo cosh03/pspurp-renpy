@@ -149,9 +149,14 @@ static int s_file_ok(int f) { return f >= 0 && f < nfile; }
 
 /* image file drawn into a rect (logical size ow x oh mapped onto w x h; cropped layers keep their offset) */
 static void s_draw_file(int f, float x, float y, float w, float h, unsigned color) {
+	f = ent_file(f);
 	if (!s_file_ok(f)) return;
 	FileRec *fr = &files[f];
 	if (fr->kind == 1) { fill_rect(x, y, w, h, (fr->color & 0xFFFFFF) | ((((fr->color >> 24) * (color >> 24)) / 255) << 24)); return; }
+	if (fr->kind == 5 || fr->kind == 6) {            /* movie / frame loop in a screen (main-menu movies) */
+		if (fr->ow) draw_movie_file(f, x, y, w / fr->ow, color, 0);
+		return;
+	}
 	if (fr->kind != 0) return;
 	Tex *tx = get_tex(f);
 	if (!tx || !fr->ow || !fr->oh) return;

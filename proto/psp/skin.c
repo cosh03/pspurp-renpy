@@ -33,9 +33,21 @@ static void skin_init(void) {
 	k->ch_idle_col = (unsigned)gui("choice_button_text_idle_color", (int)k->idle_col); k->ch_hover_col = (unsigned)gui("choice_button_text_hover_color", (int)k->hover_col);
 	/* the dialogue column: the game's width, but never narrower than 3/4 of the screen (our font is relatively bigger) */
 	if (k->layout) {
-		if (k->dlg_w < SCR_W * 3 / 4) { int grow = SCR_W * 3 / 4 - k->dlg_w; k->dlg_w += grow; k->dlg_x -= grow / 2; }
-		if (k->dlg_x < 8) k->dlg_x = 8;
-		if (k->dlg_x + k->dlg_w > gw - 8) k->dlg_w = gw - 8 - k->dlg_x;
+		/* a textbox picture narrower than the screen (drawn centred at its own width) bounds the column */
+		int L = 8, R = gw - 8;
+		if (k->textbox >= 0 && k->textbox < nfile) {     /* its visible (cropped) part */
+			FileRec *t = &files[k->textbox]; int ok = t->w > 0 && t->w <= t->ow, vw = ok ? t->w : t->ow, vx = ok ? t->ox : 0;
+			if (vw < gw - 16) { L = (gw - t->ow) / 2 + vx + 6; R = L + vw - 12; }
+		}
+		int want = SCR_W * 3 / 4; if (want > R - L) want = R - L;
+		if (k->dlg_w < want && k->dlg_xa >= 300) { int grow = want - k->dlg_w; k->dlg_w = want; k->dlg_x -= grow / 2; }   /* centred text: both sides */
+		else if (k->dlg_w < want) {   /* left-aligned: grow to the right first (the game's margin stays), move left only if needed */
+			int x = k->dlg_x < L ? L : k->dlg_x;
+			k->dlg_x = x; k->dlg_w = want < R - x ? want : R - x;
+			if (k->dlg_w < want * 4 / 5) { k->dlg_x = R - want < L ? L : R - want; k->dlg_w = R - k->dlg_x; }
+		}
+		if (k->dlg_x < L) k->dlg_x = L;
+		if (k->dlg_x + k->dlg_w > R) k->dlg_w = R - k->dlg_x;
 		say_wrap_w = k->dlg_w;
 		int lines = (k->tb_h - k->dlg_y - 2) / LH(FD); box_page_lines = lines < 3 ? 3 : lines > 5 ? 5 : lines;
 		box_lines = box_page_lines;
