@@ -182,7 +182,7 @@ static void scr_load(void) {
 
 /* ---- shown screens */
 static int scr_find(int id) { for (int i = 0; i < nsshown; i++) if (sshown[i].scr == id) return i; return -1; }
-static int s_onshow_q[8], s_nonshow, s_fire_ms, s_hide_quiet;          /* `on "show"` action lists waiting for the next screen update */
+static int s_onshow_q[8], s_nonshow, s_fire_ms, s_fire_node, s_fire_rep, s_hide_quiet;          /* `on "show"` action lists waiting for the next screen update */
 static void scr_run_actions_from_code(int off);
 static void scr_hide(int id) {
 	int i = scr_find(id);
@@ -236,7 +236,7 @@ static void scr_show(int id, int call, const int *pv, int np) {
 	else { if (s_vscroll) s_vscroll_clear(d->root, 0); scr_focus = -1; s_follow = 0; }
 	s_hid_id = -1;
 	if (d->root >= 0 && sxs && sxs[d->root].onshow > 0 && s_nonshow < 8) s_onshow_q[s_nonshow++] = sxs[d->root].onshow;
-	lr_printf("screen", "show %s%s", str[d->name], call ? " (call)" : "");
+	if (lq_ok(&lq_show, id * 2 + call)) lr_printf("screen", "show %s%s", str[d->name], call ? " (call)" : "");
 }
 static void scr_reset(void) {
 	s_ncall_tag = 0; nsshown = 0; scr_focus = -1; scr_title_on = 0; scr_resume_pc = -1;
@@ -906,7 +906,7 @@ static void s_lay_node(int ni, float ax, float ay, float aw, float ah) {
 		if (n->type == T_TIMER && n->timer >= 0 && s_fire < 0 && s_timer_t0[ni] != 0xFFFFFFFFu) {     /* a one-shot timer that fired stays done */
 			int tf, ms = eval_v(n->timer, &tf); if (tf == VT_FLT) ms = (int)vf(ms, tf);      /* run-time delays are floats (seconds * 1000) */
 			if (s_timer_t0[ni] < s_t0) s_timer_t0[ni] = s_t0;
-			if (s_now - s_timer_t0[ni] >= (unsigned)(ms > 0 ? ms : 0)) { s_fire = n->action; s_fire_ms = ms; s_timer_t0[ni] = n->repeat ? s_now : 0xFFFFFFFFu; }
+			if (s_now - s_timer_t0[ni] >= (unsigned)(ms > 0 ? ms : 0)) { s_fire = n->action; s_fire_ms = ms; s_fire_node = ni; s_fire_rep = n->repeat; s_timer_t0[ni] = n->repeat ? s_now : 0xFFFFFFFFu; }
 		}
 	}
 	int focused = foc && ni == scr_focus && s_key == scr_focus_key && s_draw_on && state != ST_INPUT;     /* (no focus box round the field being typed in)  */
@@ -1309,7 +1309,9 @@ static void scr_run_actions(int off) {
 	for (int i = 0; i < n; i++) {
 		SRun *a = &r[i];
 		switch (a->type) {
-		case A_SETVAR: if (a->a < nvar) { vars[a->a] = a->val; var_str[a->a] = a->isstr; if (is_pers && is_pers[a->a]) pers_dirty = 1; } break;
+		case A_SETVAR: if (a->a < nvar) {      /* (persistent.bin is rewritten only for a changed value: a repeating timer setting it again wrote the card every second) */
+			if (is_pers && is_pers[a->a] && (vars[a->a] != a->val || var_str[a->a] != a->isstr)) pers_dirty = 1;
+			vars[a->a] = a->val; var_str[a->a] = a->isstr; } break;
 		case A_TOGGLE: if (a->a < nvar) {
 			if (a->b > 0) { int on = v_eq(vars[a->a], var_str[a->a], a->val, a->isstr, 0); vars[a->a] = on ? a->pv[0] : a->val; var_str[a->a] = (unsigned char)(on ? a->pv[1] : a->isstr); }
 			else { vars[a->a] = !vars[a->a]; var_str[a->a] = 0; }
@@ -1329,7 +1331,7 @@ static void scr_run_actions(int off) {
 			if (a->a == 0) music_request(VN_STOP, NULL, 0, 0, 300, 0);
 			else if (a->a != 2) vn_clip_stop(a->a == 1 ? 0 : a->a == 3 ? 1 : 2);
 			break;
-		case A_JUMP: lr_printf("screen", "jump %d", a->a); s_goto(a->a); return;
+		case A_JUMP: if (lq_ok(&lq_ret, -2 - a->a)) lr_printf("screen", "jump %d", a->a); s_goto(a->a); return;
 		case A_JUMPX: s_goto(a->isstr ? label_by_name(str[a->val < nstr ? a->val : nstr]) : -1); return;
 		case A_CALL: {
 			int back = state == ST_SCREEN ? scr_resume_pc : pc;
@@ -1342,12 +1344,12 @@ static void scr_run_actions(int off) {
 			if (later) { if (state == ST_SCREEN && scr_ret_var >= 0 && scr_ret_var < nvar) { vars[scr_ret_var] = a->val; var_str[scr_ret_var] = a->isstr; } break; }
 		}
 			if (state == ST_SAY || state == ST_PAUSE) {      /* a shown screen's Return() ends the say / pause it sits on (Ren'Py) */
-				lr_printf("screen", "return ends the interaction");
+				if (lq_ok(&lq_ret, -1)) lr_printf("screen", "return ends the interaction");
 				set_state(ST_RUN); run(); return;
 			}
 			if (state != ST_SCREEN) break;
 			if (scr_ret_var >= 0 && scr_ret_var < nvar) { vars[scr_ret_var] = a->val; var_str[scr_ret_var] = a->isstr; }
-			lr_printf("screen", "return %d", a->val);
+			if (lq_ok(&lq_ret, a->val)) lr_printf("screen", "return %d", a->val);
 			s_leave_call(); pc = scr_resume_pc; set_state(ST_RUN); run(); return;
 		case A_START: {
 			int keep = start_pc; if (a->a >= 0) start_pc = a->a;
@@ -1497,7 +1499,17 @@ static int scr_input(void) {
 		for (int i = 0; i < nsfoc; i++) if (sfoc[i].node == s_in_open) { s_set_focus(i); s_cur_scr = sfoc[i].scr; }
 		if (obj) { in_focus = obj; in_focus_f = VT_OBJ; input_begin_screen(obj, t, n->key, n->idle, n->hover); return 1; }
 	}
-	if (s_fire > 0) { lr_printf("screen", "timer fired (%d ms)", s_fire_ms); scr_run_actions(s_fire); return 1; }
+	if (s_fire > 0) {
+		/* Ren'Py runs a timer's action and keeps handling input in the same interaction. Returning here every time
+		 * one fired swallowed the pad: a `timer 0.1 repeat True` (Killer Chat's block_progression, waiting for the
+		 * player to open a channel) fires on every frame once frames take >= 100 ms on the PSP, so no press was ever
+		 * seen. Only when the action changed the interaction (a Return / Jump, a screen shown or hidden, a code
+		 * action still running) does the frame end here; otherwise the pad is read below as usual. */
+		int st0 = state, ns0 = nsshown, ser0 = s_serial, pc0 = pc, rp0 = scr_resume_pc;
+		if (lq_ok(&lq_timer, s_fire_node)) lr_printf("screen", "timer fired (%d ms%s)", s_fire_ms, s_fire_rep ? ", repeating" : "");
+		scr_run_actions(s_fire);
+		if (state != st0 || nsshown != ns0 || s_serial != ser0 || pc != pc0 || scr_resume_pc != rp0 || act_mode) return 1;
+	}
 	s_stick_scroll();
 	/* `key` statements: run their action (focus keys only when nothing is focusable) */
 	unsigned null_keys = 0;              /* buttons the shown screens swallow (pressed or not) */
@@ -1536,7 +1548,7 @@ static int scr_input(void) {
 	 * shown under it took every press, so the transition never ended and the first presses hit the screen too early) */
 	int take = state != ST_TRANS && (state == ST_SCREEN || titled || (blocked && nsfoc));
 	if (!take) return 0;
-	if (!(state == ST_SCREEN || titled) && (pad_now & ~pad_prev & 0xF0)) lr_printf("screen", "focus input (blocking screen, %d buttons)", nsfoc);
+	if (!(state == ST_SCREEN || titled) && (pad_now & ~pad_prev & 0xF0) && lq_ok(&lq_act, -1)) lr_printf("screen", "focus input (blocking screen, %d buttons)", nsfoc);
 	if (pressed(PSP_CTRL_START) && !titled) { open_sys(); return 1; }
 	if (s_foc_index() < 0 && nsfoc) {          /* first focus: the topmost screen's first button (a popup over a menu) */
 		int top = nsfoc - 1; while (top > 0 && sfoc[top - 1].scr == sfoc[nsfoc - 1].scr) top--;
@@ -1581,7 +1593,7 @@ static int scr_input(void) {
 	if (act && s_foc_index() >= 0) {
 		SNode *n = &snodes[scr_focus]; SFoc *fo = &sfoc[s_foc_index()];
 		for (int q = 0; q < fo->nl; q++) if (fo->lv[q] >= 0 && fo->lv[q] < nvar) { vars[fo->lv[q]] = fo->lval[q]; var_str[fo->lv[q]] = (unsigned char)fo->lf[q]; }   /* the button's `for` element */
-		lr_printf("screen", "activate node %d", scr_focus);
+		if (lq_ok(&lq_act, scr_focus)) lr_printf("screen", "activate node %d", scr_focus);
 		state_since = now_ms(); s_cur_scr = fo->scr;
 		if (n->type == T_BAR) return 1;            /* (Cross on a bar: nothing; Left / Right move it) */
 		if (n->type == T_INPUT) { int obj; const char *t = s_input_text(n, &obj); if (obj) { in_focus = obj; in_focus_f = VT_OBJ; input_begin_screen(obj, t, n->key, n->idle, n->hover); } return 1; }

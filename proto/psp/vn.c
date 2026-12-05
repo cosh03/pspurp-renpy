@@ -99,6 +99,35 @@ static PspurpFlip flip;
 static unsigned now_ms(void) { return (unsigned)(sceKernelGetSystemTimeWide() / 1000); }
 static unsigned now_us(void) { return sceKernelGetSystemTimeLow(); }
 
+/* ---- lastrun.log lines a game can repeat many times a second (a repeating screen timer, a screen shown / returned
+ * per chat message, print() in a loop): every line is a Memory Stick open / write / close, so each kind is rate
+ * limited per window of LQ_WIN_MS: each key (the screen, the timer node, the text...) is logged LQ_SAME times, at
+ * most LQ_MAX lines of the kind in all. What is held back is counted and reported with the periodic stats (lq_flush). */
+#define LQ_WIN_MS 30000u
+#define LQ_MAX 40u
+#define LQ_SAME 2u
+#define LQ_KEYS 12
+typedef struct { const char *what; unsigned t0, n, dropped, nk; int key[LQ_KEYS]; unsigned cnt[LQ_KEYS]; } LQuiet;
+static LQuiet lq_show = { "screen show" }, lq_timer = { "screen timer" }, lq_ret = { "screen return / jump" },
+              lq_act = { "screen input" }, lq_py = { "py print" }, lq_trans = { "trans" };
+static LQuiet *const lq_all[] = { &lq_show, &lq_timer, &lq_ret, &lq_act, &lq_py, &lq_trans };
+static int lq_ok(LQuiet *q, int key) {
+	unsigned t = now_ms();
+	if (!q->t0 || t - q->t0 >= LQ_WIN_MS) { q->t0 = t | 1; q->n = 0; q->nk = 0; }
+	unsigned k = 0; while (k < q->nk && q->key[k] != key) k++;
+	if (k == q->nk && k < LQ_KEYS) { q->key[k] = key; q->cnt[k] = 0; q->nk++; }
+	if (q->n >= LQ_MAX || (k < LQ_KEYS && q->cnt[k] >= LQ_SAME)) { q->dropped++; return 0; }
+	q->n++; if (k < LQ_KEYS) q->cnt[k]++;
+	return 1;
+}
+static void lq_flush(void) {
+	for (unsigned i = 0; i < sizeof lq_all / sizeof lq_all[0]; i++) if (lq_all[i]->dropped) {
+		lr_printf("note", "%u %s line(s) not logged (repeats, rate limit)", lq_all[i]->dropped, lq_all[i]->what);
+		lq_all[i]->dropped = 0;
+	}
+}
+static int lq_hash(const char *s) { unsigned h = 2166136261u; while (*s) h = (h ^ (unsigned char)*s++) * 16777619u; return (int)h; }
+
 /* ---- frame cost (lag on hardware): per frame the time of its parts and the work done, summed into windows that
  * lastrun.log reports as `frames=` lines (periodic, per transition, per shown-screen set). Times in us:
  * upd = update() (input, script, screen pass 0), scr0 = screen layout passes without drawing (in update),
@@ -2139,7 +2168,7 @@ static void run(void) {
 			if (sub_depth) { if (c[1] >= 0) { eval(c[1]); sub_rv = expr_id; sub_rf = expr_str; } else { sub_rv = 0; sub_rf = 0; } sub_done = 1; return; }
 			pc += 2; break;
 		case OP_LOG: { char b[240]; int f, v = c[1] >= 0 ? eval_v(c[1], &f) : 0; v_repr(v, c[1] >= 0 ? f : 1, b, sizeof b, 0);
-			if (debug_flags & 4096) lr_printf("py", "%s (%u us, calls %u, gc %d/%u us)", b, now_us(), py_calls, hp_gcs, hp_gc_us); else lr_printf("py", "%s", b);
+			if (debug_flags & 4096) lr_printf("py", "%s (%u us, calls %u, gc %d/%u us)", b, now_us(), py_calls, hp_gcs, hp_gc_us); else if (lq_ok(&lq_py, lq_hash(b))) lr_printf("py", "%s", b);
 			pc += 2; break; }
 		case OP_CAMERA: cam_prog = c[1]; cam_t0 = now_ms(); pc += 2; break;
 		case OP_INPUT: interact_pc = pc; interaction(); input_begin(c); set_state(ST_INPUT); return;
@@ -2250,7 +2279,11 @@ typedef struct { unsigned char *b; int n, cap, err; } Buf;
 static int card_free_clusters(void) {
 	struct { unsigned max_clusters, free_clusters, max_sectors, sector_size, sector_count; } di;
 	void *pdi = &di; memset(&di, 0, sizeof di);
-	return sceIoDevctl("ms0:", 0x02425818, &pdi, sizeof pdi, NULL, 0) >= 0 ? (int)di.free_clusters : -1;
+	/* the game's own storage: ms0:, or ef0: on a PSP Go's internal storage */
+	char dev[8] = "ms0:"; const char *c = strchr(game_dir[0] ? game_dir : own_dir, ':');
+	int dl = c ? (int)(c - (game_dir[0] ? game_dir : own_dir)) + 1 : 0;
+	if (dl > 1 && dl < (int)sizeof dev) { memcpy(dev, game_dir[0] ? game_dir : own_dir, dl); dev[dl] = 0; }
+	return sceIoDevctl(dev, 0x02425818, &pdi, sizeof pdi, NULL, 0) >= 0 ? (int)di.free_clusters : -1;
 }
 static int card_refused;     /* the last card_write_file was refused (sleep / critical memory / card lock busy), not
                               * failed: retry later */
@@ -2801,7 +2834,7 @@ static void end_trans(void) {
 	if (tr_frames > 1) {
 		unsigned avg = tr_us_sum / (tr_frames - 1);
 		if (tr_us_max > 25000) tr_slow_frames++;
-		if (tr_logged < 12 || tr_us_max > 25000) {
+		if ((tr_logged < 12 || tr_us_max > 25000) && lq_ok(&lq_trans, tr_kind)) {
 			tr_logged++;
 			lr_printf("trans", "kind=%s ms=%d frames=%u avg_frame_us=%u max_frame_us=%u", tr_kind == 1 ? "dissolve" : tr_kind == 4 ? "shake" : tr_kind == 5 ? "move" : "fade",
 			          tr_kind == 1 || tr_kind == 4 || tr_kind == 5 ? tr_d1 : tr_d1 + tr_d2 + tr_d3, tr_frames, avg, tr_us_max);
@@ -3662,6 +3695,7 @@ static int callback_thread(SceSize args, void *argp) {
 }
 
 static void log_stats(const char *when) {
+	lq_flush();
 	mem_sample();
 	lr_printf("stats", "%s heap_peak_kb=%u tex_kb=%u tex_peak_kb=%u budget_kb=%u textures=%d loads=%u preloads=%u avg_load_us=%u max_load_us=%u evictions=%u over_budget=%u misses=%u slow_trans=%u audio=[%s blocks=%u underruns=%u voice_underruns=%u max_dec_us=%u max_read_us=%u reopens=%u]",
 	          when, heap_peak / 1024, tex_bytes / 1024, tex_peak / 1024, tex_budget / 1024, ntex, tex_loads, preloads, tex_loads ? tex_load_us_total / tex_loads : 0,
