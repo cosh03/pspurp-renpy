@@ -2252,18 +2252,24 @@ static int card_free_clusters(void) {
 	void *pdi = &di; memset(&di, 0, sizeof di);
 	return sceIoDevctl("ms0:", 0x02425818, &pdi, sizeof pdi, NULL, 0) >= 0 ? (int)di.free_clusters : -1;
 }
-static int card_refused;     /* the last card_write_file was refused (sleep / critical memory), not failed: retry later */
+static int card_refused;     /* the last card_write_file was refused (sleep / critical memory / card lock busy), not
+                              * failed: retry later */
+static int card_busy;        /* ... refused because the card lock was busy (HOME menu / pspurp-link / another write) */
+static unsigned card_busy_t; /* when: no new try for 1 s after it (the callers retry every frame) */
 static int card_write_file(const char *tmp, const char *final, const void *b, int n, int cap, const char *who) {
 	/* diagnostics (lost-free-space freezes): the write is announced with the free count BEFORE it starts (log +
 	 * PSPLink tty), and the free count after it, so the last line before a freeze names the write */
-	card_refused = 1;
+	card_refused = 1; card_busy = 0;
 	if (lr_suspended()) return 0;                  /* sleeping: written after the wake (callers retry / stay dirty) */
+	if (card_busy_t && now_ms() - card_busy_t < 1000) { card_busy = 1; return 0; }
 	if (mem_low()) { lr_tty_line("low memory: card write deferred: ", who); return 0; }
 	card_refused = 0;
 	int fr0 = card_free_clusters();
 	lr_printf("cardwrite", "%s begin n=%d free=%d", who, n, fr0);
 	lr_tty_line("cardwrite begin ", who);
-	if (!lr_io_lock_who(5000000, who)) { lr_printf("error", "card write skipped (lock busy): %s", who); return 0; }
+	/* lr_io_lock also takes the shared PSPURP card lock: busy = not now (kept in RAM, retried), not an error */
+	if (!lr_io_lock_who(5000000, who)) { card_refused = card_busy = 1; card_busy_t = now_ms() | 1; lr_tty_line("card lock busy: card write deferred: ", who); return 0; }
+	card_busy_t = 0;
 	const char *w = tmp ? tmp : final;
 	SceUID f = sceIoOpen(w, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
 	int ok = f >= 0 && lr_guarded_write(f, b, n, cap, 0, who) == n;
@@ -2389,7 +2395,7 @@ static int save_game(int slot) {
 	if (!ok && !o.err && card_refused) {           /* low memory / sleep: kept in RAM, written when memory is back */
 		free(pend_save.b); pend_save.b = o.b; pend_save.n = o.n; pend_save.slot = slot; o.b = NULL;
 		snprintf(pend_save.path, sizeof pend_save.path, "%s", p); snprintf(pend_save.tmp, sizeof pend_save.tmp, "%s", pt);
-		notice("Not saved - low memory");
+		notice(card_busy ? "Not saved yet - card busy" : "Not saved - low memory");
 		lr_printf("save", "slot=%d deferred (free_kb=%u)", slot, vm_free_kb());
 	}
 	free(o.b);
@@ -3323,7 +3329,7 @@ static void pers_save(void) {         /* RPS2: object table, then (name, value) 
 	put_graph(&o);
 	for (int i = 0; i < nvar; i++) if (is_pers[i]) { bput_s(&o, str[var_name[i]]); put_val(&o, vars[i], var_str[i]); }
 	gx_end();
-	if (!o.err) { if (!card_write_file(pt, p, o.b, o.n, CARD_WRITE_CAP, "persistent") && (lr_suspended() || mem_low_flag)) pers_dirty = 1; }
+	if (!o.err) { if (!card_write_file(pt, p, o.b, o.n, CARD_WRITE_CAP, "persistent") && (card_refused || lr_suspended() || mem_low_flag)) pers_dirty = 1; }
 	else lr_printf("error", "persistent.bin not written (%d bytes, out of memory)", o.n);
 	free(o.b);
 }
@@ -3480,7 +3486,7 @@ static void update(void) {
 			if ((d >= 1000 && done == 0) || (d >= 3000 && done == 1) || (d >= 6000 && done == 2)) { done++; lr_printf("wake", "+%u ms %s", d, vn_audio_state()); if (done == 3) wake_at = 0; }
 		}
 	}
-	if (pers_dirty && !mem_low() && (state == ST_SAY || state == ST_MENU || state == ST_TITLE || state == ST_END)) pers_save();
+	if (pers_dirty && !mem_low() && !(card_busy_t && now_ms() - card_busy_t < 1000) && (state == ST_SAY || state == ST_MENU || state == ST_TITLE || state == ST_END)) pers_save();
 	mem_low();                                             /* the floors are polled every 250 ms (frees at MEM_SOFT) */
 	deferred_writes();
 	for (int c = 0; c < VN_CLIPS; c++) if (clip_queue[c] >= 0 && !vn_clip_busy(c)) { int f = clip_queue[c]; clip_queue[c] = -1; sound_play(c, f, 0); clip_loopf[c] = -1; }

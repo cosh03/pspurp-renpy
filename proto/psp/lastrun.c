@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <malloc.h>
 #include "lastrun.h"
+#include "pspurp_cardlock.h"
 
 static char lr_path[300];
 static long lr_size;
@@ -38,10 +39,25 @@ static void lr_tty(const char *a, const char *b, const char *c) {
 	char t[200]; int n = snprintf(t, sizeof t, "[renpy] %s%s%s\n", a, b ? b : "", c ? c : "");
 	if (n > 0) sceIoWrite(1, t, n < (int)sizeof t ? n : (int)sizeof t - 1);
 }
-static int lr_lock_us_who(unsigned us, const char *who) {
+/* The PSPURP card lock (pspurp_cardlock.c; library PspurpCard of the HOME menu plugin, shared with the menu, the
+ * launcher and pspurp-link; a local lock without the plugin): taken after lr_sema by every holder of this lock except
+ * the power callback (lr_suspend: it may wait through the sleep and must be released by the same thread), and given
+ * back before lr_sema by the same thread. lr_pcl: the current lr_sema holder holds it too. */
+static volatile int lr_pcl;
+static int lr_lock2(unsigned us, const char *who, int shared) {
 	if (lr_sema < 0) return 1;
 	SceUInt to = us;
-	if (sceKernelWaitSema(lr_sema, 1, &to) >= 0) { lr_holder = who; lr_holder_t = sceKernelGetSystemTimeWide(); return 1; }
+	if (sceKernelWaitSema(lr_sema, 1, &to) >= 0) {
+		if (shared) {
+			if (!pcl_lock((int)(us / 1000))) {   /* not now: the caller's "not now" path (dropped / kept in RAM) */
+				sceKernelSignalSema(lr_sema, 1);
+				lr_tty("card lock busy (HOME menu / link); not now: ", who, NULL);
+				return 0;
+			}
+			lr_pcl = 1;
+		}
+		lr_holder = who; lr_holder_t = sceKernelGetSystemTimeWide(); return 1;
+	}
 	const char *h = (const char *)lr_holder;
 	unsigned ms = (unsigned)((sceKernelGetSystemTimeWide() - lr_holder_t) / 1000ULL);
 	lr_dropped++; lr_drop_ms = ms;
@@ -51,10 +67,16 @@ static int lr_lock_us_who(unsigned us, const char *who) {
 	lr_tty("  (", who, ")");
 	return 0;
 }
+static int lr_lock_us_who(unsigned us, const char *who) { return lr_lock2(us, who, 1); }
 static int lr_lock_us(unsigned us) { return lr_lock_us_who(us, "log"); }
 static volatile int lr_susp;
 static int lr_lock(void) { return lr_susp ? 0 : lr_lock_us(1000000); }
-static void lr_unlock(void) { lr_holder = "-"; if (lr_sema >= 0) sceKernelSignalSema(lr_sema, 1); }
+static void lr_unlock(void) {
+	lr_holder = "-";
+	if (lr_sema < 0) return;
+	if (lr_pcl) { lr_pcl = 0; pcl_unlock(); }
+	sceKernelSignalSema(lr_sema, 1);
+}
 /* The player's other Memory Stick writes (saves, persistent.bin, prefs.bin) take the same lock: no card write,
  * rename, remove or sync of this process ever runs beside another (2026-12-04: the 5th card that lost ALL its
  * free space as one unreferenced cluster chain froze right after a choice, where persistent.bin is rewritten on
@@ -70,7 +92,7 @@ void lr_suspend(int on) {
 	if (on) {
 		if (lr_susp) return;
 		lr_susp = 1;
-		lr_susp_locked = lr_lock_us_who(3000000, "suspend");
+		lr_susp_locked = lr_lock2(3000000, "suspend", 0);   /* never the shared card lock here (power callback) */
 		if (lr_susp_locked && lr_dev[0]) sceIoSync(lr_dev, 0);
 		lr_tty(lr_susp_locked ? "suspend: card writes stopped" : "suspend: card lock busy 3 s, sleeping anyway", NULL, NULL);
 	} else {
@@ -231,6 +253,7 @@ void lr_start(const char *path, const char *player, const char *version, const c
 	lr_line("game", game);
 	lr_line("game_dir", game_dir);
 	lr_line("return", ret && *ret ? ret : "none");
+	lr_line("note", pcl_linked() ? "card lock: shared with the HOME menu" : "card lock: local (no menu plugin)");
 	time_t t = time(NULL);
 	struct tm tm;
 	gmtime_r(&t, &tm);
