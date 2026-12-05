@@ -22,4 +22,9 @@ void vn_audio_shutdown(void);
 void vn_audio_dump(const char *dir, unsigned seconds);   /* debug: raw PCM of each stream + the mix */
 const char *vn_audio_debug(int stream);
 int vn_voice_opens(void);
+/* wake trace: audio / callback threads queue lines, the main thread logs them; sleeps seen by the clock detector */
+void vn_audio_tracef(const char *fmt, ...);
+void vn_audio_trace_flush(void (*out)(const char *));
+unsigned vn_audio_sleeps(void);
+const char *vn_audio_state(void);
 #endif

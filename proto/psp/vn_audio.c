@@ -8,7 +8,9 @@
 #include <pspaudio.h>
 #include <pspmp3.h>
 #include <psputility.h>
+#include <psprtc.h>
 #include <string.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "vn_audio.h"
@@ -57,6 +59,9 @@ typedef struct {
 	volatile unsigned rate_live;       /* rate of the data in the ring */
 	unsigned pos_frac;                 /* output resampler position (16.16) */
 	SceUID th;
+	int fails, rfails, dfails, trace_dec;
+	unsigned samp_base, resume_samp;       /* sample (per channel) at the handle's start; where to resume after a wake */
+	unsigned skip_to, skip_t0; int mid_fresh, mid_err;   /* reopened mid-file: not decoded yet; fallback skip from the start */         /* wake reopens without a decoded frame in between; transient read / decode errors in a row */
 	int logged, logged_mem; char dbg[96]; volatile const char *dstep; volatile unsigned nreq, nopen, ndec; char hist[64];
 } Stream;
 
@@ -64,6 +69,9 @@ static unsigned char __attribute__((aligned(64))) mbuf0[64 * 1024], mbuf1[32 * 1
 static short __attribute__((aligned(64))) pbuf0[1152 * 2 * 2], pbuf1[1152 * 2 * 2];
 static short ring0[RATE * 2 * 2], ring1[22050 * 2 * 2];
 static Stream S[2];
+#ifdef VN_SUSPEND_TEST
+static volatile int fault_opens, fault_dead[2], fault_mid;   /* test: opens that fail (the Memory Stick right after a wake); reads on a dead file */
+#endif
 
 typedef struct { volatile const short *pcm; volatile int frames, pos, shift, loop; } Clip;
 static Clip clips[VN_CLIPS];
@@ -109,6 +117,9 @@ static int fill(Stream *s) {
 	/* never hand sceMp3 an empty block at the end of the stream (NotifyAddStreamData(0) aborted PPSSPP) */
 	if (pos >= s->end) { s->at_end = 1; return 0; }
 	if (pos + towrite > s->end) towrite = s->end - pos;
+#ifdef VN_SUSPEND_TEST
+	if (fault_dead[s == &S[1]]) return -1;
+#endif
 	SceUInt32 t0 = sceKernelGetSystemTimeLow();
 	if (sceIoLseek32(s->fd, pos, PSP_SEEK_SET) < 0) return -1;
 	int r = sceIoRead(s->fd, dst, towrite);
@@ -120,13 +131,26 @@ static int fill(Stream *s) {
 }
 
 static void s_close(Stream *s) {
+#ifdef VN_SUSPEND_TEST
+	fault_dead[s == &S[1]] = 0;
+#endif
 	if (s->h >= 0) { sceMp3ReleaseMp3Handle(s->h); s->h = -1; }
 	if (s->fd >= 0) { sceIoClose(s->fd); s->fd = -1; }
 }
 
+#ifdef VN_SUSPEND_TEST
+/* test: a sleep the decoders never saw: reads on their open files fail from now on, then opens fail for a while */
+void vn_audio_fault(int open_fails) {
+	fault_opens = open_fails; fault_mid = 8;
+	for (int k = 0; k < 2; k++) if (S[k].fd >= 0) fault_dead[k] = 1;
+}
+#endif
 /* opens list[idx] at byte position at (0 = start) */
 static int s_open(Stream *s, int at) {
 	const char *path = s->list[s->idx];
+#ifdef VN_SUSPEND_TEST
+	if (fault_opens > 0) { fault_opens--; snprintf(status, sizeof status, "%s: open %s failed (test)", s->name, path); s->fd = -1; return -1; }
+#endif
 	unsigned base = 0, size = 0; char real[PATHLEN];          /* "@<offset> <size> <file>": a member of data.pak */
 	if (path[0] == '@' && sscanf(path + 1, "%u %u %199[^\n]", &base, &size, real) == 3) path = real;
 	s->fd = sceIoOpen(path, PSP_O_RDONLY, 0777);
@@ -162,14 +186,20 @@ static int s_open(Stream *s, int at) {
 	s->ch = sceMp3GetMp3ChannelNum(s->h); if (s->ch < 1) s->ch = 2;
 	s->rate = sceMp3GetSamplingRate(s->h); if (s->rate <= 0) s->rate = RATE;
 	s->handle_start = at; s->handle_frames = 0; s->at_end = 0;
+	s->samp_base = at > s->start && s->kbps > 0 ? (unsigned)((unsigned long long)(at - s->start) * s->rate / ((unsigned)s->kbps * 125)) : 0;
 	snprintf(status, sizeof status, "%s %d Hz %d ch %d kbps", s->name, s->rate, s->ch, s->kbps);
 	return 0;
 }
 
+static int s_position(Stream *s);
+static int mark(Stream *s);
 static int s_position(Stream *s) {     /* byte offset of the next undecoded frame (CBR estimate) */
 	if (s->kbps <= 0 || s->rate <= 0) return s->start;
 	return s->handle_start + (int)((long long)s->handle_frames * s->kbps * 125 / s->rate);
 }
+
+/* the position to resume at: byte offset (returned) and sample (resume_samp, for the skip fallback) */
+static int mark(Stream *s) { s->resume_samp = s->samp_base + s->handle_frames; return s_position(s); }
 
 static void ramp(Stream *s, int target, int ms) {
 	int blocks = ms * (RATE / BLOCK) / 1000;
@@ -187,26 +217,73 @@ static void flush_ring(Stream *s) {
 	s->primed = 0;
 }
 
+/* ---- wake trace: audio threads never write the log themselves (the card lock can be held for a second, or
+ * for the whole sleep); they queue short lines here and the main thread logs them (vn_audio_trace_flush) */
+#define TRN 32
+static char tr_line[TRN][112]; static volatile unsigned tr_w, tr_r; static SceUID tr_sema = -1;
+void vn_audio_tracef(const char *fmt, ...) {
+	char b[112]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+	if (tr_sema >= 0) sceKernelWaitSema(tr_sema, 1, NULL);
+	if (tr_w - tr_r < TRN) { unsigned ms = sceKernelGetSystemTimeLow() / 1000; snprintf(tr_line[tr_w % TRN], 112, "%u ms %s", ms, b); tr_w++; }
+	if (tr_sema >= 0) sceKernelSignalSema(tr_sema, 1);
+}
+void vn_audio_trace_flush(void (*out)(const char *)) {
+	while (tr_r != tr_w) { char b[112]; memcpy(b, tr_line[tr_r % TRN], 112); tr_r++; out(b); }
+}
+/* sleep detector, independent of the power callback (which may come late, or after the threads already ran into
+ * dead handles): the RTC keeps counting through a sleep, the system timer does not. A jump of their difference
+ * = the PSP slept. Returns the count of sleeps seen. */
+static volatile unsigned sleeps_seen; static volatile int clk_init; static long long clk_off;
+static unsigned sleep_check(void) {
+	u64 tick; if (sceRtcGetCurrentTick(&tick) < 0) return sleeps_seen;
+	long long rtc_us = (long long)(tick / (sceRtcGetTickResolution() / 1000000 ? sceRtcGetTickResolution() / 1000000 : 1));
+	long long off = rtc_us - (long long)sceKernelGetSystemTimeWide();
+	if (!clk_init) { clk_off = off; clk_init = 1; return sleeps_seen; }
+	long long d = off - clk_off;
+	if (d > 1500000 || d < -1500000) { clk_off = off; sleeps_seen++; vn_audio_tracef("sleep detected: clock jump %lld ms (suspending=%d resume_gen=%u)", d / 1000, vn_suspending, vn_resume_gen); }
+	return sleeps_seen;
+}
+
+/* reopen list[idx] at byte position at after a wake / a dead handle. Right after a wake the Memory Stick is not
+ * ready yet on hardware (opens fail for a while): retry for up to 5 s instead of giving up (HW 2026-12-05: the
+ * sound went on ~1 s from the ring after the wake, then silence; sounds started later worked). Waits out a sleep
+ * that is still going on; stops early for a new request. 0 = open, -1 = gave up, 1 = a request came in. */
+static int reopen_at(Stream *s, int at, unsigned gen) {
+	unsigned t0 = sceKernelGetSystemTimeLow();
+	for (int t = 0; t < 150 && !term; t++) {           /* up to ~30 s: the stick can take long after a wake */
+		while (vn_suspending && !term) sceKernelDelayThread(20000);
+		if (s->req_gen != gen) { vn_audio_tracef("%s reopen: new request, stopped retrying", s->name); return 1; }
+		vn_audio_stats.reopens++;
+		if (s_open(s, at) == 0) {
+			vn_audio_tracef("%s reopened at %d of %d after %d tries %u ms, %d Hz ch=%d", s->name, at > s->start ? at - s->start : 0, s->end - s->start, t + 1, (sceKernelGetSystemTimeLow() - t0) / 1000, s->rate, s->ch);
+			s->trace_dec = 3; s->mid_fresh = at > s->start; s->mid_err = 0; return 0;
+		}
+		if (t < 5 || t % 25 == 0) vn_audio_tracef("%s reopen try %d failed: %s", s->name, t + 1, status);
+		sceKernelDelayThread(t < 20 ? 100000 : 250000);
+	}
+	vn_audio_tracef("%s reopen gave up: %s", s->name, status);
+	return -1;
+}
+
 static int decoder_main(SceSize args, void *argp) {
 	Stream *s = *(Stream **)argp;
 	pspSdkDisableFPUExceptions();
-	unsigned gen = 0, rgen = vn_resume_gen;
+	unsigned gen = 0, rgen = vn_resume_gen, wake_t = 0, sseen = sleeps_seen;
 	int resume_at = -1;
 	while (!term) {
 		if (vn_suspending) {                     /* going to sleep: no I/O; the handles die with the sleep */
-			if (s->h >= 0) { resume_at = s_position(s); s_close(s); }
+			if (s->h >= 0) { resume_at = mark(s); s_close(s); vn_audio_tracef("%s closed for the sleep at %d (playing=%d)", s->name, resume_at, s->playing); }
 			sceKernelDelayThread(20000); continue;
 		}
-		if (rgen != vn_resume_gen) {
-			rgen = vn_resume_gen;
+		if (rgen != vn_resume_gen || sseen != sleep_check()) {
+			vn_audio_tracef("%s wake: %s h=%d playing=%d resume_at=%d ring=%d", s->name, rgen != vn_resume_gen ? "resume callback" : "clock jump", s->h, s->playing, resume_at, used(s));
+			rgen = vn_resume_gen; sseen = sleeps_seen;
 			/* the sleep came before this thread saw vn_suspending (it was waiting / decoding): its file and sceMp3
 			 * handle died with the sleep but are still "open" here -> the ring drained ~1 s, then silence
 			 * (HW 2026-12-04, voice line). Reopen at the position reached, like a seen suspend. */
-			if (resume_at < 0 && s->h >= 0) { resume_at = s_position(s); s_close(s); }
-			if (resume_at >= 0 && s->playing) {
-				vn_audio_stats.reopens++;
-				if (s_open(s, resume_at) < 0) { s->idx = 0; if (s_open(s, 0) < 0) s->playing = 0; }
-			}
+			wake_t = sceKernelGetSystemTimeLow(); if (!wake_t) wake_t = 1;
+			if (resume_at < 0 && s->h >= 0) { resume_at = mark(s); s_close(s); }
+			if (resume_at >= 0 && s->playing && reopen_at(s, resume_at, s->req_gen) < 0) s->playing = 0;
 			resume_at = -1;
 			continue;
 		}
@@ -236,6 +313,7 @@ static int decoder_main(SceSize args, void *argp) {
 			s->dstep = "open"; s->nopen++;
 			if (kind == VN_STOP || n == 0) { s->gain = s->target = 65536; continue; }
 			memcpy(s->list, tmp, sizeof s->list); s->n = n; s->idx = 0; s->loop = loop;
+			s->fails = 0; s->skip_to = 0; s->mid_fresh = 0;
 			if (s_open(s, 0) == 0) {
 				s->dstep = "playing";
 				s->playing = 1;
@@ -245,16 +323,56 @@ static int decoder_main(SceSize args, void *argp) {
 		}
 		if (s->h < 0) { sceKernelWaitSema(s->wake, 1, NULL); continue; }
 		if (s->ring_frames - 1 - used(s) < 1152) { sceKernelDelayThread(8000); continue; }
-		if (sceMp3CheckStreamDataNeeded(s->h) > 0 && fill(s) < 0) {
-			snprintf(status, sizeof status, "%s read error", s->name); s_close(s); s->playing = 0; continue;
-		}
-		short *pcm;
+		int ferr = sceMp3CheckStreamDataNeeded(s->h) > 0 && fill(s) < 0;
+		short *pcm = NULL; int bytes = 0;
 		SceUInt32 t0 = sceKernelGetSystemTimeLow();
-		int bytes = sceMp3Decode(s->h, &pcm);
-		s->ndec++;
+		if (!ferr) { bytes = sceMp3Decode(s->h, &pcm); s->ndec++; }
 		SceUInt32 dt = sceKernelGetSystemTimeLow() - t0;
 		if (dt > vn_audio_stats.max_decode_us) vn_audio_stats.max_decode_us = dt;
-		if (bytes <= 0) {                        /* end of this track: next one in the list */
+		/* errors. 0x80671402 is the hardware's "no more data" (end of the track, PPSSPP returns 0 there): always
+		 * the end. While the PSP sleeps / wakes (vn_suspending), or within 5 s after a wake, the file and the
+		 * sceMp3 handle are dead: reopen at the position reached (the error can come before the resume is
+		 * signalled). Any other error is treated as transient (a PSPLink scrshot or a USB transfer stalls the
+		 * Memory Stick / Media Engine for a moment): keep the handle, wait and try again; only an error that
+		 * lasts (reads 2 s, decodes 10 tries) ends the track as before. */
+#ifdef VN_SUSPEND_TEST
+		if (fault_mid > 0 && s->mid_fresh && !ferr) { fault_mid--; bytes = (int)0x80671402; }
+#endif
+		/* reopened mid-file (after a wake): the PSP's decoder can refuse to start there (HW 2026-12-05: the first
+		 * decode after the reopen gave 0x80671402 and the line ended). Not the end of the track: try again, then
+		 * reopen at the file start and skip (decode without playing) to the position reached. */
+		if (s->mid_fresh && !ferr && bytes <= 0 && s->handle_start < s->end - 4096) {
+			if (++s->mid_err <= 3) { vn_audio_tracef("%s decode %08x after a mid-file reopen: try again", s->name, (unsigned)bytes); sceKernelDelayThread(5000); continue; }
+			unsigned target = s->resume_samp;
+			vn_audio_tracef("%s mid-file start refused: from the file start, skipping to sample %u", s->name, target);
+			s_close(s);
+			int rr = reopen_at(s, 0, s->req_gen);
+			if (rr < 0) s->playing = 0;
+			else if (rr == 0) { s->skip_to = target; s->skip_t0 = sceKernelGetSystemTimeLow(); }
+			continue;
+		}
+		if (bytes > 0) s->mid_fresh = 0;
+		int eot = !ferr && (bytes == 0 || bytes == (int)0x80671402 || (bytes < 0 && s->at_end));
+		if (s->trace_dec > 0) { s->trace_dec--; vn_audio_tracef("%s decode after reopen: %d%s", s->name, ferr ? -1 : bytes, ferr ? " (read error)" : ""); }
+		if (ferr || (bytes < 0 && !eot)) {
+			if (sseen != sleep_check()) continue;     /* the PSP slept: the wake path above reopens at the position */
+			int wake = vn_suspending || (wake_t && sceKernelGetSystemTimeLow() - wake_t < 15000000);
+			int n = ferr ? ++s->rfails : ++s->dfails;
+			if (n == 1) vn_audio_tracef("%s %s error %08x at %u frames%s", s->name, ferr ? "read" : "decode", ferr ? 0 : (unsigned)bytes, s->handle_frames, wake ? " (wake)" : "");
+			if (vn_suspending) { resume_at = mark(s); s_close(s); continue; }   /* reopened on the resume */
+			int at = mark(s);
+			if (wake && s->fails < 3) { s_close(s); s->fails++; if (reopen_at(s, at, s->req_gen) < 0) s->playing = 0; rgen = vn_resume_gen; continue; }
+			if (ferr ? n <= 100 : n <= 10) { sceKernelDelayThread(ferr ? 20000 : 10000); continue; }   /* transient: same handle again */
+			/* an error that stays: reopen once at the position reached (a handle that died without a sleep we
+			 * could see), then the old behaviour (read error: stop; decode error: end of the track) */
+			if (s->fails < 1 && at < s->end - 4096) { s_close(s); s->fails++; s->rfails = s->dfails = 0; if (reopen_at(s, at, s->req_gen) < 0) s->playing = 0; continue; }
+			if (ferr) { snprintf(status, sizeof status, "%s read error", s->name); vn_audio_tracef("%s", status); s_close(s); s->playing = 0; continue; }
+			vn_audio_tracef("%s decode error stays: end of the track", s->name);
+			eot = 1;
+		}
+		s->rfails = s->dfails = 0;
+		if (bytes > 0) s->fails = 0;
+		if (eot) {                               /* end of this track: next one in the list */
 			s_close(s);
 			if (s->idx + 1 < s->n) s->idx++;
 			else if (s->loop) { s->idx = 0; vn_audio_stats.loops++; }
@@ -267,6 +385,11 @@ static int decoder_main(SceSize args, void *argp) {
 		/* sceMp3Decode always returns interleaved 16-bit STEREO, also for mono files (mono read as mono played
 		 * every voice line at half speed with L/R samples interleaved: the "scrambled" voice) */
 		int frames = bytes / 4, w = s->w;
+		if (s->skip_to) {          /* the skip fallback: decoded, not played, up to the position (at most 1.5 s of work) */
+			if (s->samp_base + s->handle_frames + frames <= s->skip_to && sceKernelGetSystemTimeLow() - s->skip_t0 < 1500000) { s->handle_frames += frames; continue; }
+			vn_audio_tracef("%s skipped to sample %u of %u in %u ms", s->name, s->samp_base + s->handle_frames, s->skip_to, (sceKernelGetSystemTimeLow() - s->skip_t0) / 1000);
+			s->skip_to = 0;
+		}
 		s->rate_live = s->rate;
 		for (int i = 0; i < frames; i++) {
 			short l = pcm[i * 2], r = pcm[i * 2 + 1];
@@ -343,7 +466,13 @@ static int output_main(SceSize args, void *argp) {
 			if (dump_fd[2] >= 0 && lr_io_lock(100000)) { lr_guarded_write(dump_fd[2], o, BLOCK * 4, 1 << 16, 64 << 20, "audio dump"); lr_io_unlock(); }
 			if (--dump_blocks == 0) for (int i = 0; i < 3; i++) if (dump_fd[i] >= 0) { sceIoClose(dump_fd[i]); dump_fd[i] = -1; }
 		}
-		sceAudioSRCOutputBlocking(PSP_AUDIO_VOLUME_MAX, o);
+		int orr = sceAudioSRCOutputBlocking(PSP_AUDIO_VOLUME_MAX, o);
+		if (orr < 0) {          /* the output channel did not survive a sleep: reserve it again */
+			static unsigned nerr; if (nerr++ < 8) vn_audio_tracef("audio out error %08x: channel reserved again", (unsigned)orr);
+			sceAudioSRCChRelease(); sceKernelDelayThread(20000);
+			int rr = sceAudioSRCChReserve(BLOCK, RATE, 2); if (rr < 0 && nerr < 8) vn_audio_tracef("audio out reserve %08x", (unsigned)rr);
+		}
+		sleep_check();
 		cur ^= 1;
 	}
 	sceAudioSRCChRelease();
@@ -370,6 +499,8 @@ int vn_audio_init(void) {
 	if (r < 0 && r != (int)0x80020139) { snprintf(status, sizeof status, "mp3 module %08x", r); return -1; }
 	if ((r = sceMp3InitResource()) < 0) { snprintf(status, sizeof status, "sceMp3InitResource %08x", r); return -1; }
 	vm_note("sceMp3InitResource");
+	tr_sema = sceKernelCreateSema("vn trace", 0, 1, 1, NULL);
+	sleep_check();
 	/* decoders above the main thread (0x20): file reads for audio win over image loading */
 	s_init(&S[0], "music", mbuf0, sizeof mbuf0, pbuf0, sizeof pbuf0, ring0, RATE * 2, 0x16);
 	s_init(&S[1], "voice", mbuf1, sizeof mbuf1, pbuf1, sizeof pbuf1, ring1, 22050 * 2, 0x17);
@@ -422,5 +553,12 @@ const char *vn_audio_debug(int k) {
 	static char b[2][200]; Stream *s = &S[k & 1];
 	snprintf(b[k & 1], sizeof b[0], "%s [step=%s req=%u open=%u dec=%u h=%d playing=%d reqs=%s]", s->dbg, s->dstep ? s->dstep : "-", s->nreq, s->nopen, s->ndec, s->h, s->playing, s->hist);
 	return b[k & 1];
+}
+unsigned vn_audio_sleeps(void) { return sleeps_seen; }
+const char *vn_audio_state(void) {
+	static char b[200];
+	snprintf(b, sizeof b, "music playing=%d primed=%d ring=%d h=%d gain=%d/%d dec=%u | voice playing=%d primed=%d ring=%d h=%d gain=%d/%d dec=%u | reopens=%u",
+		S[0].playing, S[0].primed, used(&S[0]), S[0].h, S[0].gain, S[0].target, S[0].ndec, S[1].playing, S[1].primed, used(&S[1]), S[1].h, S[1].gain, S[1].target, S[1].ndec, vn_audio_stats.reopens);
+	return b;
 }
 int vn_voice_opens(void) { return ready ? (int)S[1].nopen : 0; }

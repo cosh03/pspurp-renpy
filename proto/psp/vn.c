@@ -1188,6 +1188,7 @@ static void movie_sync(void) {         /* after a frame: start / stop the decode
 		MovieRec *m = &movies[movie_idx(want)];
 		char path[320]; data_path(str[files[want].path], path, sizeof path);
 		movie_active = want; movie_idle = 0;
+		if (debug_flags & 128) lr_printf("moviereq", "%s audio=%d", str[files[want].path], (m->flags & 2) && m->audio >= 0 ? m->audio : -1);
 		if (vn_movie_open(path, m->flags & 1, m->ticks) == 0 && (m->flags & 2) && m->audio >= 0 && files[m->audio].kind == 3) {
 			sound_play(2, m->audio, m->flags & 1); movie_clip = 1;
 		}
@@ -1458,6 +1459,10 @@ typedef struct { int valid, kind, n, files[16], fi, fo, loop; unsigned t; } Musi
 static MusicReq cur_music, pend_music;
 static int voice_n, voice_files[16];
 static int clip_queue[VN_CLIPS] = { -1, -1, -1 };
+/* for saves (Ren'Py keeps what a channel plays with loop and restarts it on load; the voice of the line being shown
+ * plays again on load): the looping file of each sound slot, the current line's voice */
+static int clip_loopf[VN_CLIPS] = { -1, -1, -1 };
+static int line_voice_n, line_voice[16];
 static int expr_str;
 static unsigned char *is_pers; static int pers_dirty;     /* persistent.* variables */
 static int nvl_n, nvl_c[24], nvl_t[24];                    /* NVL page entries (character, text) */
@@ -1771,6 +1776,7 @@ static short *clip_pcm[VN_CLIPS]; static int clip_file[VN_CLIPS] = { -1, -1, -1 
 static void sound_play(int ch, int f, int loop) {
 	if (f < 0 || f >= nfile || skipping) return;
 	if (ch < 0 || ch >= VN_CLIPS) ch = 0;
+	if (debug_flags & 128) lr_printf("clipreq", "slot=%d loop=%d %s", ch, loop, str[files[f].path]);
 	vn_clip_stop(ch);
 	if (clip_file[ch] != f) {
 		sceKernelDelayThread(25000);            /* let the output thread drop the old clip */
@@ -2049,6 +2055,7 @@ static void run(void) {
 				lr_printf("shown", "pc=%d%s", pc, b);
 			}
 			if (c[1] >= 0 && c[1] < nchar && chars[c[1]].image >= 0 && na) show_image(chars[c[1]].image, -1, 0, na, &c[4], 1);
+			line_voice_n = voice_n; memcpy(line_voice, voice_files, voice_n * 4);
 			if (voice_n && !skipping) stream_files(VN_VOICE, VN_PLAY, voice_files, voice_n, 0, 0, 0);
 			else if (vn_stream_playing(VN_VOICE)) vn_stream_request(VN_VOICE, VN_STOP, NULL, 0, 0, 0, 0);
 			voice_n = 0;
@@ -2087,13 +2094,13 @@ static void run(void) {
 			else if (n) {
 				int slot = ch == 1 ? 0 : ch == 3 ? 1 : 2;
 				if (c[0] == OP_QUEUE && vn_clip_busy(slot)) clip_queue[slot] = f[0];
-				else sound_play(slot, f[0], c[4]);
+				else { sound_play(slot, f[0], c[4]); clip_loopf[slot] = c[4] ? f[0] : -1; }
 			}
 			pc += 6 + n; break; }
 		case OP_STOP:
 			if (c[1] == 0) music_request(VN_STOP, NULL, 0, 0, c[2], 0);
 			else if (c[1] == 2) vn_stream_request(VN_VOICE, VN_STOP, NULL, 0, 0, 0, 0);
-			else { int slot = c[1] == 1 ? 0 : c[1] == 3 ? 1 : 2; vn_clip_stop(slot); clip_queue[slot] = -1; }
+			else { int slot = c[1] == 1 ? 0 : c[1] == 3 ? 1 : 2; vn_clip_stop(slot); clip_queue[slot] = -1; clip_loopf[slot] = -1; }
 			pc += 3; break;
 		case OP_PAUSE: {
 			int ms = c[1];
@@ -2369,6 +2376,14 @@ static int save_game(int slot) {
 	}
 	gx_end();
 	bput_i(&o, ndyn); for (int k = 0; k < ndyn; k++) bput_s(&o, str[dyn_sid[k]]);     /* typed text (renpy.input) */
+	/* AUD1 (optional trailer): looping sound slots + the shown line's voice, by file name */
+	bput(&o, "AUD1", 4); bput_i(&o, VN_CLIPS);
+	for (int k = 0; k < VN_CLIPS; k++) {
+		int f = clip_loopf[k], on = f >= 0 && f < nfile && clip_file[k] == f && vn_clip_busy(k);
+		bput_s(&o, on ? str[files[f].path] : "");
+	}
+	bput_i(&o, line_voice_n);
+	for (int k = 0; k < line_voice_n; k++) bput_s(&o, line_voice[k] >= 0 && line_voice[k] < nfile ? str[files[line_voice[k]].path] : "");
 	char p[320], pt[320]; save_path(slot, p, sizeof p); snprintf(pt, sizeof pt, "%s.tmp", p);
 	int ok = !o.err && card_write_file(pt, p, o.b, o.n, CARD_WRITE_CAP, "save");
 	if (!ok && !o.err && card_refused) {           /* low memory / sleep: kept in RAM, written when memory is back */
@@ -2501,6 +2516,11 @@ static int place_of(const Place *pl) {
 	if (!np) return -1;
 	places = np; places[nplace] = *pl; return nplace++;
 }
+static int file_by_path(const char *pth) {      /* a saved file name -> file index in this build (-1) */
+	int sid = sx_find(pth);
+	if (sid >= 0) for (int q = 0; q < nfile; q++) if (files[q].path == sid) return q;
+	return -1;
+}
 /* older = 1: the player agreed to continue from the start of the changed scene */
 static int load_game(int slot, int older) {
 	char p[320]; int len; save_path(slot, p, sizeof p);
@@ -2508,6 +2528,7 @@ static int load_game(int slot, int older) {
 	if (!b) return SV_EMPTY;
 	unsigned t0 = now_us();
 	int st = SV_BAD, newpc = 0, nsp = 0, nstack[64], nsh = 0, miss = 0; Shown nshw[MAXSHOW]; MusicReq mus; memset(&mus, 0, sizeof mus);
+	int mus_raw[3] = { 0, 0, 0 }, has_aud = 0, aud_loop[VN_CLIPS] = { -1, -1, -1 }, aud_vn = 0, aud_voice[16];
 	char where[96] = "?";
 	if (len >= (int)sizeof(SaveHdr3) && !memcmp(b, "RVS3", 4)) {
 		SaveHdr3 h3; memcpy(&h3, b, sizeof h3);
@@ -2563,7 +2584,7 @@ static int load_game(int slot, int older) {
 			if (tid < 0) { miss++; continue; }
 			if (nsh < MAXSHOW) nshw[nsh++] = s;
 		}
-		mus.valid = rd_i(&r); mus.kind = rd_i(&r); n = rd_i(&r); mus.n = 0;
+		mus.valid = rd_i(&r); mus.kind = rd_i(&r); n = rd_i(&r); mus.n = 0; mus_raw[0] = mus.valid; mus_raw[1] = mus.kind; mus_raw[2] = n;
 		for (int k = 0; k < n && !r.bad; k++) {
 			int sid = sx_find(rd_s(&r)), fi = -1;
 			if (sid >= 0) for (int q = 0; q < nfile; q++) if (files[q].path == sid && files[q].kind >= 2 && files[q].kind <= 4) { fi = q; break; }
@@ -2596,6 +2617,13 @@ static int load_game(int slot, int older) {
 		free(vby); free(gx_list); gx_list = NULL; gx_n = 0; gc_lock--;
 		n = rd_i(&r);
 		for (int k = 0; k < n && !r.bad; k++) { const char *t = rd_s(&r); if (k < ndyn) { snprintf(str[dyn_sid[k]], 64, "%s", t); } }
+		if (!r.bad && r.p + 4 <= r.e && !memcmp(r.p, "AUD1", 4)) {      /* saves before 2026-12-05 end here: audio as before */
+			r.p += 4; has_aud = 1;
+			int nc = rd_i(&r);
+			for (int k = 0; k < nc && !r.bad; k++) { const char *pth = rd_s(&r); int fi = pth[0] ? file_by_path(pth) : -1; if (k < VN_CLIPS) aud_loop[k] = fi; if (pth[0] && fi < 0) miss++; }
+			int nvo = rd_i(&r);
+			for (int k = 0; k < nvo && !r.bad; k++) { int fi = file_by_path(rd_s(&r)); if (fi >= 0 && aud_vn < 16) aud_voice[aud_vn++] = fi; }
+		}
 		free(sx_tab); sx_tab = NULL;
 		if (r.bad) lr_printf("warn", "save %d: truncated", slot);
 	} else { free(b); return SV_BAD; }
@@ -2606,6 +2634,16 @@ static int load_game(int slot, int older) {
 	vn_stream_request(VN_VOICE, VN_STOP, NULL, 0, 0, 0, 0);
 	if (mus.valid && mus.kind != VN_STOP && mus.n) { mus.kind = VN_PLAY; mus.fi = 300; mus.fo = 300; music_do(&mus); }
 	else music_request(VN_STOP, NULL, 0, 0, 300, 0);
+	/* movies restart on load (Ren'Py: displayables are rebuilt), with their audio; the sounds of the game left
+	 * stop, the saved looping ones start again; the voice of the line the save shows plays again */
+	if (movie_active >= 0) { vn_movie_stop(); if (movie_clip) vn_clip_stop(2); movie_clip = 0; movie_active = -1; }
+	for (int k = 0; k < VN_CLIPS; k++) { vn_clip_stop(k); clip_queue[k] = -1; clip_loopf[k] = -1; }
+	line_voice_n = 0;
+	if (has_aud) {
+		for (int k = 0; k < VN_CLIPS; k++) if (aud_loop[k] >= 0) { sound_play(k, aud_loop[k], 1); clip_loopf[k] = aud_loop[k]; }
+		if (aud_vn && pc >= 0 && pc < ncode && code[pc] == OP_SAY) { voice_n = aud_vn; memcpy(voice_files, aud_voice, aud_vn * 4); }
+	}
+	lr_printf("load", "audio: music=%d (saved valid=%d kind=%d n=%d) loops=%d,%d,%d voice=%d%s", mus.valid ? mus.n : 0, mus_raw[0], mus_raw[1], mus_raw[2], aud_loop[0], aud_loop[1], aud_loop[2], voice_n, has_aud ? "" : " (no audio record)");
 	set_state(ST_RUN);
 	run();
 	lr_printf("load", "slot=%d status=%d pc=%d at=%s misses=%d restore_us=%u", slot, st, pc, where, miss, now_us() - t0);
@@ -2661,7 +2699,8 @@ static void open_title(void) {
 static void open_title_now(void) {
 	list_reset(110);
 	list_add("Start", 1); list_add("Load", 2); list_add("Preferences", 3); list_add("Quit", 4);
-	nshown = 0; nprev = 0; vn_clip_stop(0); pend_music.valid = 0; cut_file = -1;
+	nshown = 0; nprev = 0; pend_music.valid = 0; cut_file = -1; line_voice_n = 0;
+	for (int k = 0; k < VN_CLIPS; k++) { vn_clip_stop(k); clip_queue[k] = -1; clip_loopf[k] = -1; }
 	vn_stream_request(VN_VOICE, VN_STOP, NULL, 0, 0, 0, 0);
 	if (mm_music >= 0) music_request(VN_PLAY, &mm_music, 1, 500, 500, 1); else music_request(VN_STOP, NULL, 0, 0, 500, 0);
 	set_state(ST_TITLE);
@@ -3255,6 +3294,15 @@ static void fake_suspend(void) {
 	vn_suspending = 0; vn_resume_gen++;
 	lr_printf("note", "SUSPEND_TEST: resumed (reopens=%u)", vn_audio_stats.reopens);
 }
+/* L + R + Triangle: a sleep the decoders did not see (files die under them, opens fail ~1 s after the wake) */
+void vn_audio_fault(int open_fails);
+static void fake_suspend_hard(void) {
+	lr_line("note", "SUSPEND_TEST: hard fake sleep");
+	vn_audio_fault(10);
+	sceKernelDelayThread(1500000);
+	vn_resume_gen++;
+	lr_printf("note", "SUSPEND_TEST: hard resumed (reopens=%u)", vn_audio_stats.reopens);
+}
 #endif
 
 static void end_cutscene(void) {
@@ -3373,7 +3421,7 @@ static void begin_game(void) {
 	vm_frames_clear(); in_focus = in_focus_f = 0; boot_phase = 0;
 	py_run_init();
 	scr_reset();
-	sp = 0; nshown = nprev = 0; memset(atl_base, 0, sizeof atl_base); pc = start_pc; nhist = 0; box_hidden = 0; voice_n = 0; nvl_n = 0; cam_prog = -1; say_char = say_text = -1;
+	sp = 0; nshown = nprev = 0; memset(atl_base, 0, sizeof atl_base); pc = start_pc; nhist = 0; box_hidden = 0; voice_n = 0; line_voice_n = 0; nvl_n = 0; cam_prog = -1; say_char = say_text = -1;
 	{	/* testing: <game>/jump.txt names a label the new game starts at (the rig reaches deep scenes directly) */
 		char p[320]; int l; snprintf(p, sizeof p, "%s/jump.txt", game_dir); unsigned char *a = slurp(p, &l);
 		if (a) {     /* "<label> [var=value ...]": a string value is one of the game's strings, else a number */
@@ -3397,6 +3445,7 @@ static void begin_game(void) {
 }
 
 static volatile unsigned suspends, resumes;     /* power callback counts */
+static void wake_log(const char *l) { lr_line("wake", l); }
 static void update(void) {
 	SceCtrlData pad; sceCtrlPeekBufferPositive(&pad, 1);
 	pspurp_remote_apply(&pad);
@@ -3406,6 +3455,8 @@ static void update(void) {
 #ifdef VN_SUSPEND_TEST
 	unsigned fs = PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER | PSP_CTRL_SELECT;
 	if ((pad_now & fs) == fs && (pad_prev & fs) != fs) { fake_suspend(); return; }
+	unsigned fh = PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER | PSP_CTRL_TRIANGLE;
+	if ((pad_now & fh) == fh && (pad_prev & fh) != fh) { fake_suspend_hard(); return; }
 #endif
 	int in_game = state == ST_SAY || state == ST_PAUSE || state == ST_TRANS || state == ST_RUN || state == ST_MENU || state == ST_MOVIE;
 	int was_skipping = skipping;
@@ -3419,17 +3470,34 @@ static void update(void) {
 		if (t - tick_t >= 1000 && (vn_stream_playing(VN_VOICE) || state == ST_MOVIE || cut_file >= 0)) { tick_t = t; scePowerTick(0); }
 		static unsigned seen_s, seen_r;
 		if (suspends != seen_s || resumes != seen_r) { seen_s = suspends; seen_r = resumes; lr_printf("power", "suspends=%u resumes=%u", seen_s, seen_r); }
+		/* wake trace: what the audio threads queued, then their state 1 / 3 / 6 s after a wake */
+		static unsigned seen_sl, wake_at, wake_rep;
+		if (!lr_suspended()) vn_audio_trace_flush(wake_log);
+		if (vn_audio_sleeps() != seen_sl || resumes != wake_rep) { seen_sl = vn_audio_sleeps(); wake_rep = resumes; wake_at = t; }
+		if (wake_at) {
+			unsigned d = t - wake_at;
+			static unsigned done; if (d < 500) done = 0;
+			if ((d >= 1000 && done == 0) || (d >= 3000 && done == 1) || (d >= 6000 && done == 2)) { done++; lr_printf("wake", "+%u ms %s", d, vn_audio_state()); if (done == 3) wake_at = 0; }
+		}
 	}
 	if (pers_dirty && !mem_low() && (state == ST_SAY || state == ST_MENU || state == ST_TITLE || state == ST_END)) pers_save();
 	mem_low();                                             /* the floors are polled every 250 ms (frees at MEM_SOFT) */
 	deferred_writes();
-	for (int c = 0; c < VN_CLIPS; c++) if (clip_queue[c] >= 0 && !vn_clip_busy(c)) { int f = clip_queue[c]; clip_queue[c] = -1; sound_play(c, f, 0); }
+	for (int c = 0; c < VN_CLIPS; c++) if (clip_queue[c] >= 0 && !vn_clip_busy(c)) { int f = clip_queue[c]; clip_queue[c] = -1; sound_play(c, f, 0); clip_loopf[c] = -1; }
 #ifdef VN_HOST
 	if (vnh_jump[0]) { int t = label_by_name(vnh_jump); fprintf(stderr, "vnhost: jump %s -> %d\n", vnh_jump, t); vnh_jump[0] = 0; if (t >= 0) { s_goto(t); return; } }
 #endif
 	if (novlf && (state == ST_SAY || state == ST_PAUSE || state == ST_MENU || state == ST_SCREEN)) {   /* overlay functions: once per interaction */
 		static unsigned ovl_since = 1;
 		if (state_since != ovl_since) { ovl_since = state_since; int s0 = state, p0 = pc; for (int i = 0; i < novlf && state == s0 && pc == p0; i++) scr_run_actions(ovlf[i]); }
+	}
+	if (state == ST_TITLE) {          /* testing: <game>/load.txt = slot loaded 1.5 s after the title shows (also over the game's own menu screen) */
+		static int load_txt_done;
+		if (now_ms() - state_since >= 1500 && !load_txt_done) {
+			load_txt_done = 1;
+			char p[320]; int l; snprintf(p, sizeof p, "%s/load.txt", game_dir); unsigned char *a = slurp(p, &l);
+			if (a) { int sl = atoi((char *)a); free(a); lr_printf("note", "load.txt: slot %d -> %d", sl, load_game(sl, 1)); return; }
+		}
 	}
 	if (scr_input()) return;                               /* screen.c: timers, keys, focus */
 	int adv = pressed(PSP_CTRL_CROSS) || skipping;
@@ -3563,7 +3631,9 @@ static void update(void) {
 
 /* ------------------------------------------------------------------------------------------------ boot / exit */
 static int exit_callback(int a, int b, void *c) { exit_requested = 1; return 0; }
+
 static int power_callback(int unknown, int flags, void *arg) {
+	vn_audio_tracef("power callback flags=%08x suspending=%d", flags, vn_suspending);    /* wake trace (logged by the main thread) */
 	if (flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY)) {
 		if (!vn_suspending) suspends++;
 		vn_suspending = 1;                       /* audio decoders + movie close their files */
