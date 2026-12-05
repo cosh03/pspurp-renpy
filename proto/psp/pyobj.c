@@ -10,8 +10,9 @@ enum { E_COPY = 24, E_LOC, E_GETATTR, E_SETATTR, E_NEW, E_CALL, E_MCALL, E_ISINS
        E_LISTOF, E_GETATTRD, E_JF, E_JMP,
        /* round 2: run-time strings, attributes / variables by name, comprehensions, list helpers, input focus, actions */
        E_STROF, E_INTOF, E_FLTOF, E_CAT, E_FMT, E_GETATTRN, E_SETATTRN, E_STORE, E_ITER, E_CAPPEND, E_CSET, E_CEND, E_AGG,
-       E_INFOCUS, E_RUNACT };
-enum { VT_INT, VT_STR, VT_LIST, VT_DICT, VT_FLT, VT_OBJ, VT_CLS };
+       E_INFOCUS, E_RUNACT, E_MEASURE, E_NONE };
+static void s_measure_screen(int sid, float aw, float ah, float *w, float *h);
+enum { VT_INT, VT_STR, VT_LIST, VT_DICT, VT_FLT, VT_OBJ, VT_CLS, VT_NONE = 8 };     /* VT_NONE: Python's None (value 0; not equal to 0) */
 #define IS_HEAP(f) ((f) == VT_LIST || (f) == VT_DICT || (f) == VT_OBJ)
 
 typedef struct { int cnt, cap; int *v; unsigned char *f; short cls; unsigned char kind, mark; } HObj;
@@ -61,6 +62,7 @@ static int h_copy(int h, int f) {           /* shallow copy (list(x), x[:], dict
 }
 static int str_same(int a, int b) { return a == b || !strcmp(str[a < nstr && a >= 0 ? a : nstr], str[b < nstr && b >= 0 ? b : nstr]); }
 static int v_eq(int a, int af, int b, int bf, int depth) {
+	if (af == VT_NONE || bf == VT_NONE) return af == bf;
 	if (af == VT_STR && bf == VT_STR) return str_same(a, b);
 	if (af == VT_FLT || bf == VT_FLT) { if ((af != VT_INT && af != VT_FLT) || (bf != VT_INT && bf != VT_FLT)) return 0; return vf(a, af) == vf(b, bf); }
 	if ((af == VT_LIST && bf == VT_LIST) || (af == VT_DICT && bf == VT_DICT)) {     /* by content */
@@ -349,6 +351,7 @@ static int v_repr(int v, int f, char *o, int n, int depth) {
 	case VT_STR: return snprintf(o, n, depth ? "'%s'" : "%s", str[v >= 0 && v < nstr ? v : nstr]);
 	case VT_FLT: return v_str(v, f, o, n);
 	case VT_CLS: return snprintf(o, n, "<class %s>", v >= 0 && v < ncls ? str[clss[v].name] : "?");
+	case VT_NONE: return snprintf(o, n, "None");
 	case VT_LIST: case VT_DICT: case VT_OBJ: {
 		HObj *l = H(v); int k = 0;
 		if (f == VT_OBJ) return snprintf(o, n, "<%s object>", l->cls >= 0 && l->cls < ncls ? str[clss[l->cls].name] : "?");
@@ -562,8 +565,8 @@ static int py_op(int op, int e, int *st, int *sf, int *pn) {
 			st[n - 1] = r; if (op == E_LISTOF) sf[n - 1] = VT_LIST;
 		} else if (op == E_LISTOF) { st[n - 1] = h_new(2, -1, 0); sf[n - 1] = VT_LIST; }
 		break;
-	case E_LOC: { int s = exprs[e++]; if (n < 32) { st[n] = fr_base + s < FR_MAX ? fr_v[fr_base + s] : 0; sf[n] = fr_base + s < FR_MAX ? fr_f[fr_base + s] : 0; n++; } break; }
-	case E_CLASS: if (n < 32) { st[n] = exprs[e]; sf[n] = VT_CLS; n++; } e++; break;
+	case E_LOC: { int s = exprs[e++]; if (n < ES_MAX) { st[n] = fr_base + s < FR_MAX ? fr_v[fr_base + s] : 0; sf[n] = fr_base + s < FR_MAX ? fr_f[fr_base + s] : 0; n++; } break; }
+	case E_CLASS: if (n < ES_MAX) { st[n] = exprs[e]; sf[n] = VT_CLS; n++; } e++; break;
 	case E_GETATTR: case E_GETATTRD: {
 		int sid = exprs[e++], fb = op == E_GETATTR ? exprs[e++] : -1, d = 0, df = 0;
 		if (op == E_GETATTRD) { if (n < 2) return -1; n--; d = st[n]; df = sf[n]; }
@@ -687,12 +690,12 @@ static int py_op(int op, int e, int *st, int *sf, int *pn) {
 		if (itf == VT_STR) {
 			const char *t = S_(it);
 			if (i >= (int)strlen(t)) { e += off; break; }
-			st[n - 1] = i + 1; if (n < 32) { st[n] = rs_new(t + i, 1); sf[n] = VT_STR; n++; }
+			st[n - 1] = i + 1; if (n < ES_MAX) { st[n] = rs_new(t + i, 1); sf[n] = VT_STR; n++; }
 			break;
 		}
 		int step = itf == VT_DICT ? 2 : 1;
 		if (!h_ok(it, itf) || itf == VT_OBJ || i * step >= H(it)->cnt) { e += off; break; }
-		st[n - 1] = i + 1; if (n < 32) { st[n] = H(it)->v[i * step]; sf[n] = H(it)->f[i * step]; n++; }
+		st[n - 1] = i + 1; if (n < ES_MAX) { st[n] = H(it)->v[i * step]; sf[n] = H(it)->f[i * step]; n++; }
 		break; }
 	case E_CAPPEND: if (n < 4) return -1; n--; h_push(st[n - 2], st[n], sf[n]); break;
 	case E_CSET: {
@@ -708,6 +711,26 @@ static int py_op(int op, int e, int *st, int *sf, int *pn) {
 			int cnt = sp > 0 ? (b > a ? (b - a + sp - 1) / sp : 0) : (a > b ? (a - b - sp - 1) / -sp : 0); if (cnt > 100000) cnt = 100000;
 			int r = h_new(2, -1, cnt); for (int i = 0; i < cnt; i++) h_push(r, a + i * sp, 0);
 			n -= 2; st[n - 1] = r; sf[n - 1] = VT_LIST; break;
+		}
+		if (k >= 13 && k <= 16) {     /* key= sorts: [[key, value], ...] -> values by key (stable); 15/16: written into the list below */
+			int inplace = k >= 15, rev = k == 14 || k == 16; if (n < 1 + inplace) return -1;
+			int p = st[n - 1], pf = sf[n - 1], cnt = pf == VT_LIST && h_ok(p, VT_LIST) ? H(p)->cnt : 0;
+			HObj *l = cnt ? H(p) : NULL;
+			for (int i = 1; i < cnt; i++) { int t = l->v[i]; unsigned char tf = l->f[i]; int j = i - 1;       /* insertion sort on the pairs */
+				int tk = 0, tkf = 0; if (tf == VT_LIST && h_ok(t, VT_LIST) && H(t)->cnt) { tk = H(t)->v[0]; tkf = H(t)->f[0]; }
+				while (j >= 0) {
+					int q = l->v[j], qk = 0, qkf = 0; if (l->f[j] == VT_LIST && h_ok(q, VT_LIST) && H(q)->cnt) { qk = H(q)->v[0]; qkf = H(q)->f[0]; }
+					if (!(rev ? v_lt(qk, qkf, tk, tkf) : v_lt(tk, tkf, qk, qkf))) break;
+					l->v[j + 1] = l->v[j]; l->f[j + 1] = l->f[j]; j--; }
+				l->v[j + 1] = t; l->f[j + 1] = tf; }
+			if (inplace) {
+				int d = st[n - 2], df = sf[n - 2];
+				if (df == VT_LIST && h_ok(d, VT_LIST) && H(d)->cnt == cnt)
+					for (int i = 0; i < cnt; i++) { int q = l->v[i]; if (l->f[i] == VT_LIST && h_ok(q, VT_LIST) && H(q)->cnt > 1) { H(d)->v[i] = H(q)->v[1]; H(d)->f[i] = H(q)->f[1]; } }
+				n -= 1; st[n - 1] = 0; sf[n - 1] = 0; break;
+			}
+			for (int i = 0; i < cnt; i++) { int q = l->v[i]; if (l->f[i] == VT_LIST && h_ok(q, VT_LIST) && H(q)->cnt > 1) { l->v[i] = H(q)->v[1]; l->f[i] = H(q)->f[1]; } }
+			break;
 		}
 		if (k == 5 || k == 8) {
 			if (n < 2) return -1;
@@ -752,9 +775,19 @@ static int py_op(int op, int e, int *st, int *sf, int *pn) {
 		if (how == 1 || (how == 2 && !same)) { in_focus = v; in_focus_f = f; in_open_pending = 1; }
 		else if (same) { in_focus = 0; in_focus_f = 0; }
 		st[n - 1] = 0; sf[n - 1] = 0; break; }
+	case E_MEASURE: {             /* renpy.render(<description>, w, h).get_size(): params..., w, h -> [w, h] (game px) */
+		int sid = exprs[e++], sc = exprs[e++], np = exprs[e++];
+		if (np < 0 || np > 16 || n < np + 2) return -1;
+		float aw = vf(st[n - 2], sf[n - 2]), ah = vf(st[n - 1], sf[n - 1]), k = sc > 0 ? sc / 10000.0f : 1, w = 0, h = 0;
+		for (int i = 0; i < np; i++) { int v = exprs[e + i], b = n - 2 - np + i; if (v >= 0 && v < nvar) { vars[v] = st[b]; var_str[v] = (unsigned char)sf[b]; } }
+		e += np;
+		s_measure_screen(sid, aw * k, ah * k, &w, &h);
+		n -= np + 2;
+		int r = h_new(2, -1, 2); h_push(r, (int)(w / k + 0.5f), 0); h_push(r, (int)(h / k + 0.5f), 0);
+		st[n] = r; sf[n] = VT_LIST; n++; break; }
 	case E_RUNACT: {              /* renpy.run(<screen actions>) from game code */
 		int off = exprs[e++]; *pn = n; scr_run_actions_from_code(off);
-		if (n < 32) { st[n] = 0; sf[n] = 0; n++; } break; }
+		if (n < ES_MAX) { st[n] = 0; sf[n] = 0; n++; } break; }
 	case E_JF: { int k = exprs[e++]; if (!n) return -1; n--; if (!truth(st[n], sf[n])) e += k; break; }    /* a if c else b */
 	case E_JMP: e += 1 + exprs[e]; break;
 	default: return -1;
@@ -763,6 +796,28 @@ static int py_op(int op, int e, int *st, int *sf, int *pn) {
 	return e;
 }
 
+
+/* binary operators on game objects: the left operand's __add__ / __sub__ / __lt__ ... (E_BIN codes); the right
+   operand's reflected one for + - when the left has none. 1 when it ran (the result replaces both operands). */
+static int py_dunder(int k, int *st, int *sf, int *pn) {
+	static const char *const nm[17] = { 0, "__add__", "__sub__", "__mul__", "__truediv__", "__mod__", 0, 0,
+		"__lt__", "__le__", "__gt__", "__ge__", 0, 0, "__floordiv__", 0, 0 };
+	static const char *const rn[17] = { 0, "__radd__", "__rsub__", "__rmul__", 0, 0, 0, 0, "__gt__", "__ge__", "__lt__", "__le__" };
+	static int sid[17], rsid[17], init;
+	if (k < 0 || k >= 17 || !nm[k]) return 0;
+	if (!init) { init = 1; for (int i = 0; i < 17; i++) { sid[i] = nm[i] ? sx_find(nm[i]) : -1; rsid[i] = rn[i] ? sx_find(rn[i]) : -1; } }
+	int n = *pn;                              /* b is at st[n], a at st[n - 1] (b popped, still on the rooted stack) */
+	int a = st[n - 1], af = sf[n - 1], b = st[n], bf = sf[n], m = -1, kind = 0, swap = 0;
+	if (af == VT_OBJ && sid[k] >= 0 && h_ok(a, VT_OBJ)) m = find_method(H(a)->cls, sid[k], &kind);
+	if (m < 0 && bf == VT_OBJ && rsid[k] >= 0 && h_ok(b, VT_OBJ)) { m = find_method(H(b)->cls, rsid[k], &kind); swap = 1; }
+	if (m < 0) return 0;
+	int av[2]; unsigned char avf[2];
+	av[0] = swap ? b : a; avf[0] = (unsigned char)(swap ? bf : af); av[1] = swap ? a : b; avf[1] = (unsigned char)(swap ? af : bf);
+	*pn = n + 1;                              /* both stay rooted while the method runs */
+	int rf = 0, r = call_sub(m, av, avf, 2, &rf);
+	*pn = n; st[n - 1] = r; sf[n - 1] = rf;
+	return 1;
+}
 
 /* a game method by name from C (screen inputs: get_text / set_text / enter); 0 when the object has none */
 static int py_mcall(int obj, int objf, const char *name, int *cache, const int *av, const unsigned char *af, int na, int *rf) {

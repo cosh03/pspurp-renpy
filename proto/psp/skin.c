@@ -12,7 +12,7 @@ typedef struct {
 static Skin skin;
 #define LH(f) (fonts[f].lineh)
 static void skin_init(void) {
-	int nf = 0; while (nf < 12 && fonts[nf].n) nf++;
+	int nf = 0; while (nf < MAXFONT && fonts[nf].n) nf++;
 	FD = gui("font_dialogue", 0); FN = gui("font_name", nf > 1 ? 1 : 0); FU = gui("font_ui", 0); FC = gui("font_choice", 0);
 	if (FD >= nf) FD = 0; if (FN >= nf) FN = 0; if (FU >= nf) FU = 0; if (FC >= nf) FC = 0;
 	FD0 = FD; FC0 = FC; apply_text_size();
@@ -65,11 +65,11 @@ static void blit_sub(Tex *tx, float sx0, float sy0, float sx1, float sy1, float 
 		float a = sy0 > row ? sy0 : row, b = sy1 < row + bh ? sy1 : row + bh;
 		sceGuTexImage(0, pw, bh, t->stride, (char *)t->px + row * t->stride * 2);
 		sceGuTexFlush();
-		TV *v = sceGuGetMemory(2 * sizeof(TV));
+		TV *v = gu_mem(2 * sizeof(TV));
 		v[0].u = sx0; v[0].v = a - row; v[1].u = sx1; v[1].v = b - row;
 		v[0].x = x; v[1].x = x + w; v[0].y = y + (a - sy0) * ky; v[1].y = y + (b - sy0) * ky;
 		v[0].c = v[1].c = color; v[0].z = v[1].z = 0;
-		sceGuDrawArray(GU_SPRITES, TVT, 2, 0, v);
+		gu_draw(GU_SPRITES, TVT, 2, 0, v);
 		row += bh;
 	}
 }
@@ -100,7 +100,7 @@ static void focus_ring(float x, float y, float w, float h) {
 /* Text size preference: a font held at the readability minimum swaps to its baked Small / Large variant */
 static int fsz(int f) {
 	if (prefs.textsize == 1) return f;
-	for (int i = 0; i < nfvar; i++) if (fvar[i][0] == f) { int v = fvar[i][prefs.textsize == 0 ? 1 : 2]; return v >= 0 && v < 12 && fonts[v].n ? v : f; }
+	for (int i = 0; i < nfvar; i++) if (fvar[i][0] == f) { int v = fvar[i][prefs.textsize == 0 ? 1 : 2]; return v >= 0 && v < MAXFONT && fonts[v].n ? v : f; }
 	return f;
 }
 static void apply_text_size(void) {

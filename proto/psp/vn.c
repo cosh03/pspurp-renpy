@@ -41,9 +41,11 @@ PSP_HEAP_THRESHOLD_SIZE_KB(4096);   /* this PSPSDK ignores a negative heap size:
 #ifndef VN_VERSION
 #define VN_VERSION "proto"
 #endif
+#ifndef SCR_W                   /* the host build (proto/host) draws at the game's own size: -DSCR_W=1920 -DSCR_H=1080 -DBUF_W=2048 */
 #define SCR_W 480
 #define SCR_H 272
 #define BUF_W 512
+#endif
 #define FB_BYTES (BUF_W * SCR_H * 4)
 #define SNAP_OFF (2 * FB_BYTES)
 
@@ -101,6 +103,7 @@ static void leave(const char *reason) __attribute__((noreturn));
 static void fatal(const char *msg) __attribute__((noreturn));
 
 /* ------------------------------------------------------------------------------------------------ script data */
+#define ES_MAX 64                /* expression stack: a define of 10 dicts x 13 keys needs 35 */
 enum { OP_SAY = 1, OP_SHOW, OP_SCENE, OP_HIDE, OP_WITH, OP_PLAY, OP_STOP, OP_PAUSE, OP_MENU, OP_JUMP, OP_CALL, OP_RETURN,
        OP_JMPF, OP_SET, OP_QUEUE, OP_NOP, OP_MOVIE, OP_NVLCLEAR, OP_CAMERA, OP_INPUT,
        OP_JUMPV, OP_LEAVE, OP_ARET, OP_AUTOSAVE,         /* python blocks (pycompile.py): jump/call by name, leave / end a screen action subroutine */
@@ -108,15 +111,26 @@ enum { OP_SAY = 1, OP_SHOW, OP_SCENE, OP_HIDE, OP_WITH, OP_PLAY, OP_STOP, OP_PAU
        OP_SCALL, OP_FRCLR,                               /* a call that may interact (VM frame, pyobj.c vm_enter), leave every frame (renpy.jump) */
        OP_SCREEN = 64 /* screen.c */ };
 enum { E_END, E_INT, E_VAR, E_STR, E_BIN, E_NOT, E_NEG, E_RAND, E_CHOICE, E_LIST, E_DICT, E_IN, E_LEN, E_INDEX, E_APPEND, E_REMOVE, E_CLEAR, E_SETITEM, E_ADD, E_PLAYING,
-       E_TIME, E_SHUFFLE, E_PICK, E_FLT };       /* value types: 0 int, 1 string id, 2 list, 3 dict, 4 float (bits) */
+       E_TIME, E_SHUFFLE, E_PICK, E_FLT, E_SCRSHOWN };       /* value types: 0 int, 1 string id, 2 list, 3 dict, 4 float (bits) */
 typedef struct { int path; short ox, oy, w, h; unsigned short ow, oh; unsigned char kind, fmt; unsigned color; } FileRec;
 typedef struct { int attr, group, file; unsigned char dflt; } Ent;
 typedef struct { int name, layered, n; Ent *e; } Tag;
 typedef struct { short x, xa, y, ya, zoom, alpha; } Place;
 typedef struct { int name; unsigned color; int image; unsigned char nvl, centered; } Char;
+static int novlf, ovlf[8];          /* OVLF: overlay functions (screen action lists run at the start of each interaction) */
+static int ncscr, (*cscr)[3];      /* CSCR: a character's own say screen (Character(screen=)) + its who / what parameter variables */
+static int say_cps_over;          /* the say screen's `what` text slow_cps (0: the preference) */
+static int nvl_scr = -1, nvl_dvar = -1;
+static int afm_var = -2;            /* preferences.afm_enable: the game's session auto-forward switch (-1: none) */
+static int var_by_name(const char *nm);   /* NVLS: the game's nvl screen shows NVL lines (dialogue = [[who, what], ...]) */
 
 static int scr_w, scr_h, mm_bg, mm_music, start_pc, game_name;
-#define SCRIPT_FORMAT 5        /* script.bin version this player reads (convert.py SCRIPT_VERSION) */
+/* Ren'Py's special labels: `splashscreen` once at launch, `before_main_menu` each time before the title
+ * (boot_phase 1 / 2 while they run; their final return opens the title) */
+static int boot_splash_pc = -1, boot_bmm_pc = -1, boot_phase;
+static void boot_next(void);
+static void scr_reset(void);
+#define SCRIPT_FORMAT 6        /* script.bin version this player reads (convert.py SCRIPT_VERSION) */
 #define SCRIPT_FORMAT_MIN 3    /* 3: no classes / objects; lists are copied on assignment */
 static int script_fmt = SCRIPT_FORMAT;
 static int pyc_load(const int *w, int nw);
@@ -135,6 +149,12 @@ static unsigned script_bytes;
 /* MOVI section (script.bin v2): movies (file kind 5, PSMF + poster still + audio) and frame loops (kind 6) */
 typedef struct { int fid; unsigned char kind, flags; short pad; int first, n, ticks, audio; } MovieRec;
 static int ncsw, *csw_fid, *csw_n, **csw_rows;     /* CSW1: run-time ConditionSwitch pictures (file kind 7) */
+static int neach; static int *each_fid, *each_var, *each_n; static int **each_rows;
+typedef struct { int var, maxc, n; unsigned char *blend; unsigned *col; float *th; } RcSpec;   /* col/th: [n][4 ch][maxc] */
+static int nrc; static RcSpec *rcs;
+/* GRP1: groups (Composite / Fixed / layeredimage): children (x, y offsets in screen pixels, file) */
+typedef struct { float x, y; int f; } GKid;
+static int ngrp; static int *grp_fid, *grp_n; static GKid **grp_kids;
 static int nmovie; static MovieRec *movies; static short *movie_of_file;   /* file -> movie index (-1) */
 /* ATL1 section: animated transforms (see convert.py atl_compile); Shown.place < -1 = program at -2 - place */
 static int natl; static int *atl_words;
@@ -155,6 +175,7 @@ static const SayRow *say_row(int c) { return c >= 0 && c < nsayl ? &sayl[c] : NU
 typedef struct { unsigned char what, who; unsigned what_col, who_col; } TxOutline;
 static int ntxst; static TxOutline *txst;
 static int eval(int e);
+static int scr_shown_name(int nm);
 /* a ConditionSwitch picture (kind 7): the file of the first branch whose condition holds now (-1: none) */
 static int ent_file(int f) {
 	for (int d = 0; d < 4 && f >= 0 && f < nfile && files[f].kind == 7; d++) {
@@ -330,6 +351,12 @@ static void load_script(void) {
 				linit_n[i] = k; linit_v[i] = malloc(k * 4 + 4); linit_f[i] = malloc(k + 1);
 				for (unsigned j = 0; j < k; j++) { linit_f[i][j] = RD(unsigned char); linit_v[i][j] = RD(int); }
 			}
+		} else if (!memcmp(tag, "NVLS", 4) && p + cnt * 8 <= b + len) {      /* the game's nvl screen + its dialogue variable */
+			if (cnt) { int v2[2]; memcpy(v2, p, 8); nvl_scr = v2[0]; nvl_dvar = v2[1]; } p += cnt * 8;
+		} else if (!memcmp(tag, "OVLF", 4) && p + cnt * 4 <= b + len) {      /* config.overlay_functions: action lists */
+			novlf = cnt < 8 ? cnt : 8; memcpy(ovlf, p, novlf * 4); p += cnt * 4;
+		} else if (!memcmp(tag, "CSCR", 4) && p + cnt * 12 <= b + len) {      /* per character: say screen, who / what variables */
+			ncscr = cnt < nchar ? cnt : nchar; cscr = malloc(cnt * 12 + 12); memcpy(cscr, p, cnt * 12); p += cnt * 12;
 		} else if (!memcmp(tag, "SIDE", 4) && p + cnt * 8 <= b + len) {
 			nside = cnt; side = malloc(cnt * 8 + 8); memcpy(side, p, cnt * 8); p += cnt * 8;
 			side_attr = calloc(cnt + 1, sizeof *side_attr);
@@ -352,9 +379,41 @@ static void load_script(void) {
 		} else if (!memcmp(tag, "LFP1", 4) && p + cnt * 4 <= b + len) {
 			if ((int)cnt == nlabel) { label_fp = malloc(cnt * 4 + 4); memcpy(label_fp, p, cnt * 4); }
 			p += cnt * 4;
+		} else if (!memcmp(tag, "BOOT", 4) && p + cnt * 8 <= b + len) {      /* splashscreen / before_main_menu labels */
+			/* p is not 4-byte aligned here (TXST rows are 10 bytes): the real PSP faults on unaligned int loads
+			 * (PPSSPP does not), so section readers copy with memcpy / RD, never through pointer casts */
+			if (cnt >= 1) { memcpy(&boot_splash_pc, p, 4); memcpy(&boot_bmm_pc, p + 4, 4); }
+			p += cnt * 8;
+		} else if (!memcmp(tag, "GRP1", 4)) {
+			ngrp = cnt; grp_fid = calloc(cnt + 1, 4); grp_n = calloc(cnt + 1, 4); grp_kids = calloc(cnt + 1, sizeof(GKid *));
+			for (unsigned i = 0; i < cnt && p + 8 <= b + len; i++) {
+				grp_fid[i] = RD(int); int k = RD(int); if (k < 0 || p + k * 12 > b + len) { ngrp = i; break; }
+				grp_n[i] = k; grp_kids[i] = malloc(k * sizeof(GKid) + 4); memcpy(grp_kids[i], p, k * 12); p += k * 12;
+			}
+		} else if (!memcmp(tag, "EACH", 4)) {
+			neach = cnt; each_fid = calloc(cnt + 1, 4); each_var = calloc(cnt + 1, 4); each_n = calloc(cnt + 1, 4); each_rows = calloc(cnt + 1, sizeof(int *));
+			for (unsigned i = 0; i < cnt && p + 12 <= b + len; i++) {
+				each_fid[i] = RD(int); each_var[i] = RD(int); int k = RD(int); if (k < 0 || p + k * 8 > b + len) { neach = i; break; }
+				each_n[i] = k; each_rows[i] = malloc(k * 8 + 8); memcpy(each_rows[i], p, k * 8); p += k * 8;
+			}
+		} else if (!memcmp(tag, "RCL1", 4)) {
+			nrc = 0; rcs = calloc(cnt + 1, sizeof(RcSpec));
+			for (unsigned i = 0; i < cnt && p + 12 <= b + len; i++) {
+				RcSpec *r = &rcs[i]; r->var = RD(int); r->maxc = RD(int); r->n = RD(int);
+				if (r->maxc < 2 || r->maxc > 8 || r->n < 2 || r->n > 64 || p + r->n * (4 + 32 * r->maxc) > b + len) break;
+				r->blend = malloc(r->n); r->col = malloc(r->n * 16 * r->maxc); r->th = malloc(r->n * 16 * r->maxc);
+				for (int j = 0; j < r->n; j++) {
+					r->blend[j] = RD(int);
+					for (int ch = 0; ch < 4; ch++) {
+						memcpy(&r->col[(j * 4 + ch) * r->maxc], p, 4 * r->maxc); p += 4 * r->maxc;
+						memcpy(&r->th[(j * 4 + ch) * r->maxc], p, 4 * r->maxc); p += 4 * r->maxc;
+					}
+				}
+				nrc = i + 1;
+			}
 		} else break;                        /* unknown section: stop (newer converter) */
 	}
-	for (int i = 0; i < nvar; i++) if (var_str_init[i] >= 2) var_list_reset(i);
+	for (int i = 0; i < nvar; i++) if (var_str_init[i] == 2 || var_str_init[i] == 3) var_list_reset(i);
 	movie_of_file = malloc((nfile + 1) * sizeof(short)); for (int i = 0; i <= nfile; i++) movie_of_file[i] = -1;
 	for (int i = 0; i < nmovie && i < 32767; i++)
 		if (movies[i].fid >= 0 && movies[i].fid < nfile && movies[i].first >= 0 && movies[i].first + (movies[i].kind == 6 ? movies[i].n : 1) <= nfile) movie_of_file[movies[i].fid] = i;
@@ -386,12 +445,12 @@ static void mem_sample(void) {
 /* ------------------------------------------------------------------------------------------------ textures (LRU cache) */
 /* A texture = one converted image: up to 512x512 tiles (RTX2), 16-bit, each tile its own GE texture. */
 typedef struct { void *px; short x, y, w, h, stride; } Tile;
-typedef struct { int file; int w, h, fmt, extra, bytes, ntiles; Tile *tl; unsigned used; } Tex;
+typedef struct { int file; int w, h, fmt, extra, bytes, ntiles; Tile *tl; unsigned used; unsigned *pal, *clut; float clut_v; } Tex;   /* fmt 2: 8-bit indexed, pal = source palette, clut = recoloured */
 #define MAXTEX 128
 static Tex texs[MAXTEX]; static int ntex;
 static unsigned frame_no, tex_loads, tex_load_us_total, tex_load_us_max, tex_evictions, tex_over_budget, preloads;
 
-static void free_tex(Tex *t) { for (int i = 0; i < t->ntiles; i++) free(t->tl[i].px); free(t->tl); t->tl = NULL; t->ntiles = 0; }
+static void free_tex(Tex *t) { for (int i = 0; i < t->ntiles; i++) free(t->tl[i].px); free(t->tl); t->tl = NULL; t->ntiles = 0; free(t->pal); free(t->clut); t->pal = t->clut = NULL; }
 
 /* -2 = out of memory (caller may evict and retry), -1 = bad file. The whole member is read at once (pfd: the
  * calling thread's pak fd), then its tiles are inflated from memory. */
@@ -404,7 +463,16 @@ static int read_tex_fd(const char *path, Tex *t, SceUID *pfd) {
 	memcpy(&fmt, h + 4, 2); memcpy(&w, h + 6, 2); memcpy(&hh, h + 8, 2); memcpy(&extra, h + 18, 4); memcpy(&nt, h + 22, 2);
 	if (nt == 0 || nt > 64 || 24 + nt * 14 > len) { free(m); return -1; }
 	unsigned char *th = h + 24, *z = th + nt * 14;
+	int bpp = fmt == 2 ? 1 : 2;
+	unsigned *pal = NULL, *clut = NULL;
+	if (fmt == 2) {                       /* indexed: 256 RGBA palette entries after the tile table */
+		if (z + 1024 > m + len) { free(m); return -1; }
+		pal = malloc(1024); clut = memalign(16, 1024);
+		if (!pal || !clut) { free(pal); free(clut); free(m); return -2; }
+		memcpy(pal, z, 1024); memcpy(clut, z, 1024); z += 1024;
+	}
 	Tile *tl = calloc(nt, sizeof(Tile));
+	if (!tl) { free(pal); free(clut); pal = clut = NULL; }
 	if (!tl) { free(m); return -2; }
 	int bytes = 0, r = 0;
 	for (int i = 0; i < nt && r == 0; i++) {
@@ -412,7 +480,7 @@ static int read_tex_fd(const char *path, Tex *t, SceUID *pfd) {
 		memcpy(v, th + i * 14, 10); memcpy(&zl, th + i * 14 + 10, 4);
 		tl[i].x = v[0]; tl[i].y = v[1]; tl[i].w = v[2]; tl[i].h = v[3]; tl[i].stride = v[4];
 		if (z + zl > m + len) { r = -1; break; }
-		uLongf outlen = (uLongf)v[4] * v[3] * 2;
+		uLongf outlen = (uLongf)v[4] * v[3] * bpp;
 		tl[i].px = memalign(16, outlen + 1024);   /* slack: a row is fetched as a power-of-two width */
 		if (!tl[i].px) { r = -2; break; }
 		if (uncompress(tl[i].px, &outlen, z, zl) != Z_OK) { r = -1; break; }
@@ -421,8 +489,8 @@ static int read_tex_fd(const char *path, Tex *t, SceUID *pfd) {
 		bytes += outlen;
 	}
 	free(m);
-	t->tl = tl; t->ntiles = nt;
-	if (r < 0) { for (int i = 0; i < nt; i++) free(tl[i].px); free(tl); t->tl = NULL; t->ntiles = 0; return r; }
+	t->tl = tl; t->ntiles = nt; t->pal = pal; t->clut = clut; t->clut_v = -1e9f;
+	if (r < 0) { for (int i = 0; i < nt; i++) free(tl[i].px); free(tl); t->tl = NULL; t->ntiles = 0; free(pal); free(clut); t->pal = t->clut = NULL; return r; }
 	t->w = w; t->h = hh; t->fmt = fmt; t->extra = extra ? extra : 1000; t->bytes = bytes;
 	return 0;
 }
@@ -442,6 +510,7 @@ static int evict_one(unsigned older_than) {
 static Tex *find_tex(int file) { for (int i = 0; i < ntex; i++) if (texs[i].file == file) return &texs[i]; return NULL; }
 static unsigned tex_need(int file) {
 	FileRec *fr = &files[file];
+	if (fr->fmt == 2) return (unsigned)((fr->w + 15) & ~15) * fr->h + 2048;
 	return (unsigned)((fr->w + 7) & ~7) * fr->h * 2;
 }
 
@@ -540,15 +609,137 @@ typedef struct { unsigned c; float x, y, z; } CV;
 #define TVT (GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D)
 #define CVT (GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D)
 static int p2(int v) { int r = 1; while (r < v) r <<= 1; return r; }
+/* The frame's display list is a fixed 512 KB: a frame with very many draws (texts with outlines, big screens) ran
+ * past its end into the statics behind it (KC on hardware: a crash back to the XMB). Before each list allocation,
+ * when the rest would not fit, the list so far is run and a new one starts in the same buffer (the GE keeps its
+ * state; the draw buffer is set again: sceGuStart re-sends only the one from sceGuDrawBuffer). */
+static void *gu_fb; static unsigned gu_flushes;
+static void gu_set_fb(void *fb) { gu_fb = fb; sceGuDrawBufferList(GU_PSM_8888, fb, BUF_W); }
+static void gu_room(int size) {
+	if (sceGuCheckList() + size + 16384 <= (int)sizeof gu_list) return;
+	sceGuFinish(); sceGuSync(0, 0);
+	sceGuStart(GU_DIRECT, gu_list); sceGuDrawBufferList(GU_PSM_8888, gu_fb, BUF_W);
+	if (!gu_flushes++) lr_printf("warn", "display list full: flushed mid-frame");
+}
+static void *gu_mem(int size) { gu_room(size); return sceGuGetMemory(size); }
+/* every draw goes through here: a screen node's transform (rotate about a centre, alpha) applies to everything
+ * drawn under it (sprites become two triangles when rotated) */
+static float g_rot, g_rcx, g_rcy, g_alpha = 1;
+static unsigned g_mulc(unsigned c) { return g_alpha >= 1 ? c : (c & 0xFFFFFF) | ((unsigned)((c >> 24) * g_alpha + .5f) << 24); }
+static void gu_draw(int prim, int vtype, int n, const void *idx, void *vv) {
+	if (g_rot == 0 && g_alpha >= 1) { sceGuDrawArray(prim, vtype, n, idx, vv); return; }
+	int tex = (vtype & 3) != 0, sz = tex ? (int)sizeof(TV) : (int)sizeof(CV);
+	float cs = cosf(g_rot), sn = sinf(g_rot);
+	#define G_XY(p) (tex ? &((TV *)(p))->x : &((CV *)(p))->x)
+	#define G_C(p) (tex ? &((TV *)(p))->c : &((CV *)(p))->c)
+	if (g_rot == 0 || prim != GU_SPRITES) {
+		for (int i = 0; i < n; i++) {
+			char *p = (char *)vv + i * sz; *G_C(p) = g_mulc(*G_C(p));
+			if (g_rot != 0) { float *xy = G_XY(p), dx = xy[0] - g_rcx, dy = xy[1] - g_rcy; xy[0] = g_rcx + dx * cs - dy * sn; xy[1] = g_rcy + dx * sn + dy * cs; }
+		}
+		sceGuDrawArray(prim, vtype, n, idx, vv); return;
+	}
+	char *out = gu_mem(n / 2 * 6 * sz);
+	static const int order[6] = { 0, 1, 2, 1, 3, 2 };
+	for (int i = 0; i + 1 < n; i += 2) {
+		char *a = (char *)vv + i * sz, *b = a + sz;
+		for (int k = 0; k < 6; k++) {
+			int c = order[k]; char *o = out + ((i / 2) * 6 + k) * sz;
+			memcpy(o, b, sz);                                          /* colour (flat) from the second vertex */
+			float x = (c & 1) ? G_XY(b)[0] : G_XY(a)[0], y = (c & 2) ? G_XY(b)[1] : G_XY(a)[1];
+			if (tex) { ((TV *)o)->u = (c & 1) ? ((TV *)b)->u : ((TV *)a)->u; ((TV *)o)->v = (c & 2) ? ((TV *)b)->v : ((TV *)a)->v; }
+			float dx = x - g_rcx, dy = y - g_rcy; G_XY(o)[0] = g_rcx + dx * cs - dy * sn; G_XY(o)[1] = g_rcy + dx * sn + dy * cs;
+			*G_C(o) = g_mulc(*G_C(o));
+		}
+	}
+	sceGuDrawArray(GU_TRIANGLES, vtype, n / 2 * 6, idx, out);
+	#undef G_XY
+	#undef G_C
+}
 
 static void fill_rect(float x, float y, float w, float h, unsigned abgr) {
 	if (debug_flags & 64) return;
 	sceGuDisable(GU_TEXTURE_2D);
-	CV *v = sceGuGetMemory(2 * sizeof(CV));
+	CV *v = gu_mem(2 * sizeof(CV));
 	v[0].c = v[1].c = abgr; v[0].x = x; v[0].y = y; v[1].x = x + w; v[1].y = y + h; v[0].z = v[1].z = 0;
-	sceGuDrawArray(GU_SPRITES, CVT, 2, 0, v);
+	gu_draw(GU_SPRITES, CVT, 2, 0, v);
 	sceGuEnable(GU_TEXTURE_2D);
 }
+
+/* ---- recoloured pictures (RCL1): a gradient-map colorize (the better_colorize plugin's shader) evaluated per
+ * palette entry of an indexed texture; the GE looks the colours up (CLUT) at draw time */
+static float var_num(int v);
+static float rc_col(unsigned c, int k) { return ((c >> (8 * k)) & 255) / 255.f; }
+static void rc_build(const RcSpec *r, float value, const unsigned *pal, unsigned *out) {
+	int M = r->maxc, n = r->n; if (M > 8) M = 8;
+	float sec = 100.f / (n - 1.f);
+	int i0 = (int)floorf(value / sec); if (i0 > n - 2) i0 = n - 2; if (i0 < 0) i0 = 0;     /* Python: int(min(n-2, value // sec)) */
+	float pct = (value - sec * i0) / sec;
+	float C[4][8][4], T[4][8];             /* channel (r g b gray), colour slot, rgba */
+	for (int ch = 0; ch < 4; ch++) for (int k = 0; k < M; k++) {
+		unsigned a = r->col[((i0) * 4 + ch) * r->maxc + k], b = r->col[((i0 + 1) * 4 + ch) * r->maxc + k];
+		for (int q = 0; q < 4; q++) C[ch][k][q] = rc_col(a, q) + (rc_col(b, q) - rc_col(a, q)) * pct;
+		float ta = r->th[(i0 * 4 + ch) * r->maxc + k], tb = r->th[((i0 + 1) * 4 + ch) * r->maxc + k];
+		T[ch][k] = (tb - ta) * pct + ta;
+	}
+	int blend = r->blend[i0];
+	out[0] = 0;
+	for (int e = 1; e < 256; e++) {
+		unsigned p = pal[e];
+		float oa = rc_col(p, 3), orr = rc_col(p, 0), og = rc_col(p, 1), ob = rc_col(p, 2);
+		if (oa <= 0) { out[e] = 0; continue; }
+		float v = orr > og ? orr : og; if (ob > v) v = ob;
+		float F[4][4], mix = 1;
+		for (int ch = 0; ch < 4; ch++) {
+			const float *t = T[ch]; float (*c)[4] = C[ch]; int L, R; float lo = 0, hi = 0;
+			/* slots: 0 highlight/lightest, 1 colour/midpoint, 2..M-2 colours/midpoints, M-1 shadow/darkest */
+			if (v <= t[M - 1]) { L = R = M - 1; }
+			else if (v >= t[0]) { L = R = 0; }
+			else {
+				int k; for (k = M - 2; k >= 1 && !(v <= t[k]); k--) ;
+				if (k < 1) { L = 1; R = 0; lo = t[1]; hi = t[0]; } else { L = k + 1; R = k; lo = t[k + 1]; hi = t[k]; }
+				mix = hi > lo ? (v - lo) / (hi - lo) : 1; if (mix < 0) mix = 0; if (mix > 1) mix = 1;
+			}
+			if (!blend) mix = 1;
+			for (int q = 0; q < 3; q++) F[ch][q] = c[L][q] * c[L][3] + (c[R][q] * c[R][3] - c[L][q] * c[L][3]) * mix;
+			F[ch][3] = c[L][3] + (c[R][3] - c[L][3]) * mix;
+		}
+		float fc[4];
+		const float th = 0.004f;
+		if (fabsf(orr - og) <= th && fabsf(ob - og) <= th && fabsf(orr - ob) <= th) { for (int q = 0; q < 4; q++) fc[q] = F[3][q]; }
+		else {
+			float mn = orr < og ? orr : og; if (ob < mn) mn = ob;
+			float rp = (orr - mn) / (v - mn), gp = (og - mn) / (v - mn), bp = (ob - mn) / (v - mn);
+			float rb = bp / (rp + bp); if (!(rb >= 0)) rb = 0; if (rb > 1) rb = 1;
+			for (int q = 0; q < 4; q++) fc[q] = F[0][q] + (F[2][q] - F[0][q]) * rb;
+			float gm = gp / (rp + bp + gp); if (!(gm >= 0)) gm = 0; if (gm > 1) gm = 1;
+			for (int q = 0; q < 4; q++) fc[q] = fc[q] + (F[1][q] - fc[q]) * gm;
+			float dm = mn / v; if (!(dm >= 0)) dm = 0; if (dm > 1) dm = 1;
+			for (int q = 0; q < 4; q++) fc[q] = fc[q] + (F[3][q] - fc[q]) * dm;
+		}
+		/* premultiplied (colour * a) -> straight alpha for the GE */
+		float A = fc[3] * oa; if (A > 1) A = 1;
+		unsigned o = (unsigned)(A * 255 + .5f) << 24;
+		for (int q = 0; q < 3; q++) { float x = fc[3] > 0 ? fc[q] / fc[3] : 0; if (x > 1) x = 1; if (x < 0) x = 0; o |= (unsigned)(x * 255 + .5f) << (8 * q); }
+		out[e] = o;
+	}
+}
+/* the GE pixel format of a texture; indexed: the CLUT for its recolour variable's value now is loaded */
+static int tex_psm(Tex *tx) {
+	if (tx->fmt != 2) return tx->fmt ? GU_PSM_4444 : GU_PSM_5650;
+	unsigned sp = tx->file >= 0 && tx->file < nfile ? files[tx->file].color : 0;
+	if (sp >= 1 && (int)sp <= nrc && tx->pal && tx->clut) {
+		float v = var_num(rcs[sp - 1].var);
+		if (v != tx->clut_v) { rc_build(&rcs[sp - 1], v, tx->pal, tx->clut); tx->clut_v = v; sceKernelDcacheWritebackRange(tx->clut, 1024); }
+	}
+	sceGuClutMode(GU_PSM_8888, 0, 0xff, 0);
+	sceGuClutLoad(256 / 8, tx->clut);
+	return GU_PSM_T8;
+}
+static void s_draw_file(int f, float x, float y, float w, float h, unsigned color);
+/* EACH: one picture per element of a list variable (string element -> file) */
+static int each_of(int f) { for (int k = 0; k < neach; k++) if (each_fid[k] == f) return k; return -1; }
+static int grp_of(int f) { for (int k = 0; k < ngrp; k++) if (grp_fid[k] == f) return k; return -1; }
 
 /* textured quad in 64-texel strips (GE texture cache friendly) and power-of-two row bands (the declared
  * texture never reaches past the pixel buffer: PPSSPP decodes the whole declared size) */
@@ -556,9 +747,10 @@ static int blit_flip;   /* mirror the next blits horizontally (negative xzoom) *
 static int blit_vflip, blit_vflip_next;   /* mirror vertically (negative yzoom) */
 static float blit_rot, blit_cx, blit_cy;  /* rotation (radians) about (blit_cx, blit_cy): drawn as triangles */
 static int blit_rgb;    /* ignore the texture's alpha (decoded movie pictures carry alpha 0) */
+static int blit_uoff;   /* the picture starts this many texels into the (16-byte aligned) texture row */
 static void blit(void *px, int fmt, int tw, int th, int stride, float x, float y, float w, float h, unsigned color, int linear) {
 	if (debug_flags & 4) return;
-	int bpp = fmt == GU_PSM_8888 ? 4 : 2, pw = p2(tw) > 512 ? 512 : p2(tw);
+	int bpp = fmt == GU_PSM_8888 ? 4 : fmt == GU_PSM_T8 ? 1 : 2, pw = p2(tw + blit_uoff) > 512 ? 512 : p2(tw + blit_uoff);
 	sceGuTexMode(fmt, 0, 0, 0);
 	sceGuTexFunc(GU_TFX_MODULATE, blit_rgb ? GU_TCC_RGB : GU_TCC_RGBA);
 	sceGuTexFilter(linear ? GU_LINEAR : GU_NEAREST, linear ? GU_LINEAR : GU_NEAREST);
@@ -572,10 +764,10 @@ static void blit(void *px, int fmt, int tw, int th, int stride, float x, float y
 		if (blit_vflip) { y0 = y + h - (row + bh) * sy; y1 = y + h - row * sy; v0 = bh; v1 = 0; }
 		for (int u0 = 0; u0 < tw; u0 += 64) {
 			int u1 = u0 + 64 > tw ? tw : u0 + 64;
-			float x0 = x + u0 * sx, x1 = x + u1 * sx, U0 = u0, U1 = u1;
+			float x0 = x + u0 * sx, x1 = x + u1 * sx, U0 = u0 + blit_uoff, U1 = u1 + blit_uoff;
 			if (blit_flip) { x0 = x + w - u1 * sx; x1 = x + w - u0 * sx; U0 = u1; U1 = u0; }
 			if (blit_rot != 0) {
-				TV *v = sceGuGetMemory(6 * sizeof(TV));
+				TV *v = gu_mem(6 * sizeof(TV));
 				float cx[4] = { x0, x1, x0, x1 }, cy[4] = { y0, y0, y1, y1 }, cu[4] = { U0, U1, U0, U1 }, cv[4] = { v0, v0, v1, v1 };
 				static const int order[6] = { 0, 1, 2, 1, 3, 2 };
 				for (int k = 0; k < 6; k++) {
@@ -583,14 +775,14 @@ static void blit(void *px, int fmt, int tw, int th, int stride, float x, float y
 					v[k].u = cu[c]; v[k].v = cv[c]; v[k].c = color; v[k].z = 0;
 					v[k].x = blit_cx + dx * cs - dy * sn; v[k].y = blit_cy + dx * sn + dy * cs;
 				}
-				sceGuDrawArray(GU_TRIANGLES, TVT, 6, 0, v);
+				gu_draw(GU_TRIANGLES, TVT, 6, 0, v);
 				continue;
 			}
-			TV *v = sceGuGetMemory(2 * sizeof(TV));
+			TV *v = gu_mem(2 * sizeof(TV));
 			v[0].u = U0; v[0].v = v0; v[1].u = U1; v[1].v = v1;
 			v[0].x = x0; v[1].x = x1; v[0].y = y0; v[1].y = y1;
 			v[0].c = v[1].c = color; v[0].z = v[1].z = 0;
-			sceGuDrawArray(GU_SPRITES, TVT, 2, 0, v);
+			gu_draw(GU_SPRITES, TVT, 2, 0, v);
 		}
 		row += bh;
 	}
@@ -599,7 +791,8 @@ static void blit(void *px, int fmt, int tw, int th, int stride, float x, float y
 /* ---- font */
 typedef struct { unsigned cp; unsigned short x, y; unsigned char w, h; signed char xo, yo; unsigned char adv; } Glyph;
 typedef struct { int size, lineh, asc, n; Glyph *g; } Font;
-static Font fonts[12];
+#define MAXFONT 96             /* atlas entries (the converter merges sizes down to 12 for the PSP, 96 at original scale) */
+static Font fonts[MAXFONT];
 static unsigned char *atlas; static int atlas_w, atlas_h;
 static unsigned int __attribute__((aligned(16))) clut[256];
 
@@ -609,7 +802,7 @@ static void load_font(void) {
 	unsigned char *b = slurp(path, &len), *p = b;
 	if (!b || memcmp(b, "RFN1", 4)) fatal("font.bin missing or bad");
 	p += 4; atlas_w = RD(unsigned short); atlas_h = RD(unsigned short); int nf = RD(unsigned short);
-	for (int i = 0; i < nf && i < 12; i++) {
+	for (int i = 0; i < nf && i < MAXFONT; i++) {
 		Font *f = &fonts[i]; f->size = RD(unsigned short); f->lineh = RD(unsigned short); f->asc = RD(unsigned short); f->n = RD(unsigned short);
 		f->g = malloc(f->n * sizeof(Glyph));
 		for (int j = 0; j < f->n; j++) {
@@ -689,11 +882,16 @@ static int text_w(const Font *f, const char *s, const char *end) {
 	}
 	return w;
 }
-static void text_begin(void) {
+static int font_page(const Font *f) { return f->n && atlas_h > 512 ? f->g[0].y / 512 : 0; }   /* 512 px atlas pages (PSP texture limit) */
+static void text_begin(const Font *f) {
+	int pg = font_page(f), h = atlas_h > 512 ? (atlas_h - pg * 512 < 512 ? atlas_h - pg * 512 : 512) : atlas_h;
+#ifdef VN_HOST
+	pg = 0; h = atlas_h;
+#endif
 	sceGuClutMode(GU_PSM_8888, 0, 0xff, 0);
 	sceGuClutLoad(256 / 8, clut);
 	sceGuTexMode(GU_PSM_T8, 0, 0, 0);
-	sceGuTexImage(0, atlas_w, atlas_h, atlas_w, atlas);
+	sceGuTexImage(0, atlas_w, h, atlas_w, atlas + (size_t)pg * 512 * atlas_w);
 	sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGBA);
 	sceGuTexFilter(GU_NEAREST, GU_NEAREST);
 	sceGuTexFlush();
@@ -710,7 +908,11 @@ static void draw_line(int fi, float x, float y, const char *origin, const char *
 	int n = 0; const char *q = s;
 	while (*q && (!end || q < end)) { if (*q == MK) { q = mk_step(q, NULL); continue; } utf8(&q); n++; }
 	if (!n) return;
-	text_begin();
+	text_begin(f);
+	float pgv = 0;
+#ifndef VN_HOST
+	pgv = font_page(f) * 512.f;
+#endif
 	TStyle t0; ts_at(&t0, origin, s);
 	int outline = shadow ? text_outline : 0;
 	if (outline && sceGuCheckList() + n * 9 * 4 * (int)sizeof(TV) > (int)sizeof gu_list - 16384) outline = 0;   /* list nearly full: shadow only */
@@ -724,6 +926,7 @@ static void draw_line(int fi, float x, float y, const char *origin, const char *
 		if (!main_pass) { if (outline == 1) { ox = off4[pass][0]; oy = off4[pass][1]; } else if (outline) { ox = off8[pass][0] * outline; oy = off8[pass][1] * outline; } else ox = oy = 1; }
 		TStyle t = t0; float cx = x; int k = 0, kt = 0;
 		/* count italic glyphs for the triangle batch */
+		gu_room(n * 2 * 2 * sizeof(TV) + n * 2 * 6 * sizeof(TV));     /* both batches below in one list */
 		TV *v = sceGuGetMemory(n * 2 * 2 * sizeof(TV)), *tv = NULL; int nit = 0;
 		{ TStyle tt = t0; for (q = s; *q && (!end || q < end);) { if (*q == MK) { q = mk_step(q, &tt); continue; } utf8(&q); if (tt.it) nit++; } }
 		if (nit) tv = sceGuGetMemory(nit * 2 * 6 * sizeof(TV));
@@ -742,11 +945,11 @@ static void draw_line(int fi, float x, float y, const char *origin, const char *
 					if (t.it) {          /* shear: the top leans right by 0.2 of the glyph's height above the baseline */
 						float base = y + f->asc, sh = 0.2f, xt = gx + b + (base - gy) * sh, xb = gx + b + (base - gy - gh) * sh;
 						TV *w = &tv[kt]; float U0 = g->x, U1 = g->x + g->w, V0 = g->y, V1 = g->y + g->h;
-						TV qd[4] = { { U0, V0, col, xt, gy, 0 }, { U1, V0, col, xt + gw, gy, 0 }, { U0, V1, col, xb, gy + gh, 0 }, { U1, V1, col, xb + gw, gy + gh, 0 } };
+						TV qd[4] = { { U0, V0 - pgv, col, xt, gy, 0 }, { U1, V0 - pgv, col, xt + gw, gy, 0 }, { U0, V1 - pgv, col, xb, gy + gh, 0 }, { U1, V1 - pgv, col, xb + gw, gy + gh, 0 } };
 						w[0] = qd[0]; w[1] = qd[1]; w[2] = qd[2]; w[3] = qd[1]; w[4] = qd[3]; w[5] = qd[2]; kt += 6;
 					} else {
-						v[k].u = g->x; v[k].v = g->y; v[k].x = gx + b; v[k].y = gy;
-						v[k + 1].u = g->x + g->w; v[k + 1].v = g->y + g->h; v[k + 1].x = gx + b + gw; v[k + 1].y = gy + gh;
+						v[k].u = g->x; v[k].v = g->y - pgv; v[k].x = gx + b; v[k].y = gy;
+						v[k + 1].u = g->x + g->w; v[k + 1].v = g->y + g->h - pgv; v[k + 1].x = gx + b + gw; v[k + 1].y = gy + gh;
 						v[k].c = v[k + 1].c = col; v[k].z = v[k + 1].z = 0; k += 2;
 					}
 				}
@@ -758,8 +961,8 @@ static void draw_line(int fi, float x, float y, const char *origin, const char *
 			}
 			cx += adv;
 		}
-		if (k) sceGuDrawArray(GU_SPRITES, TVT, k, 0, v);
-		if (kt) { sceGuTexFilter(GU_LINEAR, GU_LINEAR); sceGuDrawArray(GU_TRIANGLES, TVT, kt, 0, tv); sceGuTexFilter(GU_NEAREST, GU_NEAREST); }
+		if (k) gu_draw(GU_SPRITES, TVT, k, 0, v);
+		if (kt) { sceGuTexFilter(GU_LINEAR, GU_LINEAR); gu_draw(GU_TRIANGLES, TVT, kt, 0, tv); sceGuTexFilter(GU_NEAREST, GU_NEAREST); }
 		endx = cx;
 	}
 	for (int i = 0; i < nr; i++) fill_rect(rx[i], ry[i], rw[i], 1, rc[i]);
@@ -771,6 +974,7 @@ static void draw_text(int fi, float x, float y, const char *s, const char *end, 
 
 /* word wrap: fills line starts/ends, returns line count (markup is zero-width) */
 #define MAXLINES 48
+static int wrap_slack;          /* added to the trailing-space test (screens re-wrapping a measured box: plain greedy) */
 static int wrap(int fi, const char *s, int maxw, const char **ls, const char **le) {
 	const Font *f = &fonts[fi]; int n = 0; TStyle t; ts_init(&t);
 	while (*s && n < MAXLINES) {
@@ -778,9 +982,16 @@ static int wrap(int fi, const char *s, int maxw, const char **ls, const char **l
 		while (*p && *p != '\n') {
 			if (*p == MK) { p = mk_step(p, &tl); continue; }
 			const char *c0 = p; unsigned cp = utf8(&p); const Glyph *g = glyph(f, cp);
-			if (cp == ' ') { brk = c0; at_brk = tl; }
-			w += glyph_adv(f, g, &tl);
-			if (w > maxw) { if (brk) { p = brk; tl = at_brk; } else p = c0; break; }
+			int ga = glyph_adv(f, g, &tl);
+			if (cp == ' ') {           /* Ren'Py counts a word's trailing space: the word fits only when it does too */
+				if (w + ga > maxw + wrap_slack && brk) { p = brk; tl = at_brk; break; }     /* (the word before goes down) */
+				brk = c0; at_brk = tl;
+			}
+			w += ga;
+			if (w > maxw) {              /* a first word wider than the line stays whole (Ren'Py: it overflows); CJK breaks anywhere */
+				if (brk) { p = brk; tl = at_brk; break; }
+				if (cp >= 0x2E80 && c0 > s) { p = c0; break; }
+			}
 		}
 		ls[n] = s; le[n] = p; n++; t = tl;
 		s = p; while (*s == ' ') s++;
@@ -843,7 +1054,7 @@ static void show_image(int tid, int place, int layer, int na, const int *attrs, 
 /* scx/scy: scale; mirrored tiles (blit_flip / blit_vflip) are placed mirrored inside the image */
 static void draw_tex2(Tex *tx, float x, float y, float scx, float scy, unsigned color) {
 	float ex = tx->extra / 1000.f * scx, ey = tx->extra / 1000.f * scy;
-	int fmt = tx->fmt ? GU_PSM_4444 : GU_PSM_5650;
+	int fmt = tex_psm(tx);
 	for (int i = 0; i < tx->ntiles; i++) {
 		Tile *t = &tx->tl[i];
 		float tx0 = blit_flip ? x + (tx->w - t->x - t->w) * ex : x + t->x * ex;
@@ -927,7 +1138,7 @@ static int ent_active(const Tag *t, const Shown *s, int j) {
 }
 
 /* ---- ATL evaluation: the state at time e (ms) is computed from the start every frame (stateless) */
-enum { AP_XPOS = 1, AP_YPOS, AP_XANCHOR, AP_YANCHOR, AP_XOFF, AP_YOFF, AP_ZOOM, AP_XZOOM, AP_YZOOM, AP_ALPHA, AP_ROT, AP_N };
+enum { AP_XPOS = 1, AP_YPOS, AP_XANCHOR, AP_YANCHOR, AP_XOFF, AP_YOFF, AP_ZOOM, AP_XZOOM, AP_YZOOM, AP_ALPHA, AP_ROT, AP_CROPX, AP_CROPY, AP_CROPW, AP_CROPH, AP_N };
 typedef struct { float v[AP_N]; unsigned char rel[AP_N]; float dim[AP_N]; } AtlState;   /* dim: px of 1.0 for fractions */
 static float atl_f(int w) { union { int i; float f; } u; u.i = w; return u.f; }
 static float atl_px(const AtlState *a, int k) { return a->rel[k] ? a->v[k] * a->dim[k] : a->v[k]; }
@@ -1000,11 +1211,13 @@ typedef struct { int tag, layer, valid; float v[AP_N]; unsigned char rel[AP_N]; 
 static AtlBase atl_base[MAXSHOW];
 static const AtlBase *atl_base_cur;          /* the base the next atl_eval starts from */
 static AtlBase *atl_base_of(int tag, int layer) { for (int i = 0; i < MAXSHOW; i++) if (atl_base[i].valid && atl_base[i].tag == tag && atl_base[i].layer == layer) return &atl_base[i]; return NULL; }
+static int atl_pos_unset;
 static void atl_eval(int prog, unsigned t0, float img_w, float img_h, AtlState *a) {
 	memset(a, 0, sizeof *a);
 	a->v[AP_XPOS] = .5f; a->rel[AP_XPOS] = 1; a->v[AP_XANCHOR] = .5f; a->rel[AP_XANCHOR] = 1;
 	a->v[AP_YPOS] = 1.f; a->rel[AP_YPOS] = 1; a->v[AP_YANCHOR] = 1.f; a->rel[AP_YANCHOR] = 1;
 	a->v[AP_ZOOM] = a->v[AP_XZOOM] = a->v[AP_YZOOM] = a->v[AP_ALPHA] = 1.f;
+	if (atl_pos_unset) a->v[AP_XPOS] = a->v[AP_YPOS] = a->v[AP_XANCHOR] = a->v[AP_YANCHOR] = NAN;   /* (screens: only what the transform sets) */
 	if (atl_base_cur) { memcpy(a->v, atl_base_cur->v, sizeof a->v); memcpy(a->rel, atl_base_cur->rel, sizeof a->rel); atl_base_cur = NULL; }
 	a->dim[AP_XPOS] = gw; a->dim[AP_YPOS] = gh; a->dim[AP_XANCHOR] = img_w; a->dim[AP_YANCHOR] = img_h;
 	if (prog < 0 || prog >= natl) return;
@@ -1018,7 +1231,7 @@ static float move_t = 1; static int move_warp;   /* TR_MOVE progress: images gli
  * ox/oy = the picture's own anchor (per mille), mapped like a picture's crop box onto the default anchor (0.5, 1.0) */
 static void expand(const char *src, char *out, int len);
 static int dyn_text(const FileRec *fr, char *buf, int n, float *w, float *h) {
-	int fi = fr->fmt < 12 && fonts[fr->fmt].n ? fr->fmt : 0; const Font *f = &fonts[fi];
+	int fi = fr->fmt < MAXFONT && fonts[fr->fmt].n ? fr->fmt : 0; const Font *f = &fonts[fi];
 	int pct = f->size ? fr->w * 10 / f->size : 100; if (pct < 10) pct = 10; if (pct > 2000) pct = 2000;
 	int o = snprintf(buf, n, "%cz%d;", MK, pct);
 	expand(str[fr->path >= 0 && fr->path < nstr ? fr->path : nstr], buf + o, n - o);
@@ -1097,6 +1310,7 @@ static void draw_shown(const Shown *s, unsigned alpha_mul) {
 		if (a > 255) a = 255;
 		if (fr->kind == 1) { fill_rect(gx, gy, gw, gh, (fr->color & 0xFFFFFF) | ((((fr->color >> 24) * a) / 255) << 24)); continue; }
 		if (fr->kind == 8) { draw_dyn_text(fr, x0, y0, zoom, a); continue; }
+		if (fr->kind == 9) { s_draw_file(ef, x0, y0, fr->ow * zoom, fr->oh * zoom_y, a << 24 | 0xFFFFFF); continue; }
 		if (fr->kind == 5 || fr->kind == 6) {
 			blit_flip = flip;
 			draw_movie_file(ef, x0, y0, zoom, a << 24 | 0xFFFFFF, s->t0);
@@ -1192,9 +1406,50 @@ static float vf(int v, int f); static int vi(int v, int f);
 static int expr_id;                       /* a list result's pool entry */
 
 static float vf(int v, int f) { union { int i; float f; } u; if (f != 4) return (float)v; u.i = v; return u.f; }
+static float var_num(int v) { return v >= 0 && v < nvar ? vf(vars[v], var_str[v]) : 0; }
 static int fv(float x) { union { int i; float f; } u; u.f = x; return u.i; }
 static int vi(int v, int f) { return f == 4 ? (int)vf(v, 4) : v; }          /* a value as an int (indices, ms) */
 #include "pyobj.c"
+#ifdef VN_HOST
+/* host scripts: `set name value` (int, float, 'string', True/False/None, ['a', 'b'] list of strings) */
+static int vnh_str(const char **pp) {
+	const char *p = *pp; char q = *p++; const char *e = strchr(p, q); if (!e) e = p + strlen(p);
+	int id = rs_new(p, (int)(e - p)); *pp = *e ? e + 1 : e; return id;
+}
+static char vnh_jump[128];
+static void input_type(char ch);
+void vnhost_type(const char *t) { if (state != ST_INPUT) { fprintf(stderr, "vnhost: type: no keyboard open\n"); return; } for (; *t; t++) input_type(*t); }   /* host script `type TEXT`: keys typed on the open keyboard */
+void vnhost_jump(const char *nm) { snprintf(vnh_jump, sizeof vnh_jump, "%s", nm); }     /* host script `jump LABEL`: next input frame */
+void vnhost_print(const char *nm) {         /* host script `print a.b.c`: a store variable / object attribute path */
+	char b[160]; snprintf(b, sizeof b, "%s", nm); char *dot = strchr(b, '.'); if (dot) *dot = 0;
+	int vi = var_by_name(b); if (vi < 0 && dot) { *dot = '.'; vi = var_by_name(b); dot = NULL; }
+	if (vi < 0) { fprintf(stderr, "vnhost: print: no variable %s\n", nm); return; }
+	int v = vars[vi], f = var_str[vi];
+	while (dot) {
+		char *a = dot + 1, *nx = strchr(a, '.'); if (nx) *nx = 0;
+		int ix = -1; char *br = strchr(a, '['); if (br) { ix = atoi(br + 1); *br = 0; }
+		if (*a) { int sid = sx_find(a), rf = 0; v = sid >= 0 ? get_attr(v, f, sid, &rf) : 0; f = rf; }
+		if (ix >= 0 && f == VT_LIST && ix < H(v)->cnt) { int k = ix; f = H(v)->f[k]; v = H(v)->v[k]; }
+		dot = nx;
+	}
+	char o[600]; v_repr(v, f, o, sizeof o, 1);
+	if (f == VT_LIST || f == VT_DICT) { HObj *l = H(v); fprintf(stderr, "vnhost: %s = %s (%d items)\n", nm, o, l->cnt); }
+	else fprintf(stderr, "vnhost: %s = %s\n", nm, o);
+}
+void vnhost_set(const char *nm, const char *val) {
+	int v = var_by_name(nm);
+	if (v < 0) { fprintf(stderr, "vnhost: set: no variable %s\n", nm); return; }
+	const char *p = val;
+	if (*p == '[') {
+		int h = h_new(VT_LIST, -1, 4); p++;
+		while (*p && *p != ']') { while (*p == ' ' || *p == ',') p++; if (*p == '\'' || *p == '"') h_push(h, vnh_str(&p), VT_STR); else if (*p && *p != ']') p++; }
+		vars[v] = h; var_str[v] = VT_LIST;
+	} else if (*p == '\'' || *p == '"') { vars[v] = vnh_str(&p); var_str[v] = VT_STR; }
+	else if (!strcmp(p, "True") || !strcmp(p, "False") || !strcmp(p, "None")) { vars[v] = p[0] == 'T'; var_str[v] = VT_INT; }
+	else if (strchr(p, '.')) { union { float f; int i; } u; u.f = strtof(p, NULL); vars[v] = u.i; var_str[v] = VT_FLT; }
+	else { vars[v] = atoi(p); var_str[v] = VT_INT; }
+}
+#endif
 void var_list_reset(int var) {     /* back to its default value: a new list / dict */
 	int k = var_init[var];
 	if (k < 0 || k >= nlinit) return;
@@ -1204,7 +1459,7 @@ void var_list_reset(int var) {     /* back to its default value: a new list / di
 }
 static int eval_core(int e, int *st, int *sf, int *pn);
 static int eval(int e) {         /* the stack is a GC root while it runs (method calls inside may collect) */
-	int st[32], sf[32], n = 0, r;
+	int st[ES_MAX], sf[ES_MAX], n = 0, r;
 	expr_id = 0; expr_str = 0;
 	if (es_depth < 48) { es_v[es_depth] = st; es_f[es_depth] = sf; es_n[es_depth] = &n; }
 	es_depth++;
@@ -1220,17 +1475,19 @@ static int eval_core(int e, int *st, int *sf, int *pn) {
 		case E_END: expr_str = n ? sf[n - 1] : 0; expr_id = n ? st[n - 1] : 0;
 			if (n && sf[n - 1] != 0 && sf[n - 1] != 1 && sf[n - 1] != 4) return truth(st[n - 1], sf[n - 1]);   /* a list is true when not empty, an object always */
 			return n ? st[n - 1] : 0;
-		case E_INT: case E_STR: case E_FLT: if (n < 32) { sf[n] = op == E_STR ? 1 : op == E_FLT ? 4 : 0; st[n++] = exprs[e]; } e++; break;
-		case E_VAR: if (n < 32) { int v = exprs[e]; sf[n] = v < nvar ? var_str[v] : 0; st[n++] = v < nvar ? vars[v] : 0; } e++; break;
+		case E_NONE: if (n < ES_MAX) { sf[n] = VT_NONE; st[n++] = 0; } break;
+		case E_INT: case E_STR: case E_FLT: if (n < ES_MAX) { sf[n] = op == E_STR ? 1 : op == E_FLT ? 4 : 0; st[n++] = exprs[e]; } e++; break;
+		case E_VAR: if (n < ES_MAX) { int v = exprs[e]; sf[n] = v < nvar ? var_str[v] : 0; st[n++] = v < nvar ? vars[v] : 0; } e++; break;
 		case E_NOT: if (n) { st[n - 1] = !truth(st[n - 1], sf[n - 1]); sf[n - 1] = 0; } break;
 		case E_NEG: if (n) { if (sf[n - 1] == 4) st[n - 1] ^= (int)0x80000000; else { st[n - 1] = -st[n - 1]; sf[n - 1] = 0; } } break;
-		case E_TIME: if (n < 32) { sf[n] = 0; st[n++] = (int)(sceKernelGetSystemTimeWide() / 1000000); } break;
+		case E_TIME: if (n < ES_MAX) { sf[n] = 0; st[n++] = (int)(sceKernelGetSystemTimeWide() / 1000000); } break;
 		case E_SHUFFLE: if (n && sf[n - 1] == 2 && h_ok(st[n - 1], 2)) { HObj *l = H(st[n - 1]);
 			for (int i = l->cnt - 1; i > 0; i--) { int j = (int)((unsigned)rand() % (unsigned)(i + 1)), tv = l->v[i]; unsigned char tf = l->f[i]; l->v[i] = l->v[j]; l->f[i] = l->f[j]; l->v[j] = tv; l->f[j] = tf; }
 			expr_id = st[n - 1]; } break;
 		case E_PICK: if (n && sf[n - 1] == 2) { HObj *l = H(st[n - 1]);
 			if (l->cnt) { int j = (int)((unsigned)rand() % (unsigned)l->cnt); st[n - 1] = l->v[j]; sf[n - 1] = l->f[j]; } else { st[n - 1] = 0; sf[n - 1] = 0; } } break;
-		case E_PLAYING: if (n < 32) { int ch = exprs[e++]; sf[n] = 0; st[n++] = vn_stream_playing(ch == 2 ? VN_VOICE : VN_MUSIC) ? 1 : 0; } else e++; break;
+		case E_SCRSHOWN: if (n < ES_MAX) { int nm = exprs[e++]; sf[n] = 0; st[n++] = scr_shown_name(nm); } else e++; break;
+		case E_PLAYING: if (n < ES_MAX) { int ch = exprs[e++]; sf[n] = 0; st[n++] = vn_stream_playing(ch == 2 ? VN_VOICE : VN_MUSIC) ? 1 : 0; } else e++; break;
 		case E_RAND: if (n >= 2) { int b = vi(st[n - 1], sf[n - 1]), a = vi(st[n - 2], sf[n - 2]); n--; unsigned span = (unsigned)b - (unsigned)a + 1; st[n - 1] = b >= a ? a + (int)(span ? (unsigned)rand() % span : (unsigned)rand()) : a; sf[n - 1] = 0; } break;
 		case E_CHOICE: { int k = exprs[e++]; if (k > 0 && n >= k) { int pick = n - k + (int)((unsigned)rand() % (unsigned)k); st[n - k] = st[pick]; sf[n - k] = sf[pick]; n -= k - 1; } break; }
 		case E_LIST: case E_DICT: {
@@ -1251,6 +1508,11 @@ static int eval_core(int e, int *st, int *sf, int *pn) {
 		case E_INDEX: {
 			if (n < 2) return 0;
 			int k = st[--n], kf = sf[n], c = st[n - 1], cf = sf[n - 1], v = 0, f = 0;
+			if (cf == VT_OBJ) {                /* obj[k] -> obj.__getitem__(k) (menu entries are tuples in Ren'Py) */
+				static int gsid = -2; if (gsid == -2) gsid = sx_find("__getitem__");
+				int kind = 0, m = gsid >= 0 && h_ok(c, VT_OBJ) ? find_method(H(c)->cls, gsid, &kind) : -1;
+				if (m >= 0) { int av[2] = { c, k }; unsigned char af[2] = { VT_OBJ, (unsigned char)kf }; n++; int rf = 0, r = call_sub(m, av, af, 2, &rf); n--; st[n - 1] = r; sf[n - 1] = rf; break; }
+			}
 			if (kf == 4 && cf == 2) { k = vi(k, 4); kf = 0; }
 			if (cf == 2) { HObj *l = H(c); if (k < 0) k += l->cnt; if (k >= 0 && k < l->cnt) { v = l->v[k]; f = l->f[k]; } }
 			else if (cf == 3) { int i = h_find(c, 3, k, kf); if (i >= 0) { v = H(c)->v[i + 1]; f = H(c)->f[i + 1]; } }
@@ -1281,6 +1543,7 @@ static int eval_core(int e, int *st, int *sf, int *pn) {
 				if ((k == 12) == (ta != 0)) { st[n - 1] = b; sf[n - 1] = sf[n]; }
 				break;
 			}
+			if ((sf[n - 1] == VT_OBJ || sf[n] == VT_OBJ) && py_dunder(k, st, sf, &n)) break;     /* a + b -> a.__add__(b) (datetime, ...) */
 			if (k == 6 || k == 7) { r = v_eq(a, sf[n - 1], b, sf[n], 0); st[n - 1] = k == 6 ? r : !r; sf[n - 1] = 0; break; }
 			if ((sf[n] == 4 || sf[n - 1] == 4)) {          /* float arithmetic / comparison */
 				float x = vf(a, sf[n - 1]), y = vf(b, sf[n]), z = 0; int isf = 1;
@@ -1315,6 +1578,7 @@ static int eval_core(int e, int *st, int *sf, int *pn) {
 			case 5: r = b ? a % b + (((a % b) && ((a < 0) != (b < 0))) ? b : 0) : 0; break; case 8: r = a < b; break;
 			case 9: r = a <= b; break; case 10: r = a > b; break; case 11: r = a >= b; break;
 			case 15: r = a < b ? a : b; break; case 16: r = a > b ? a : b; break;      /* min / max */
+			case 17: r = a & b; break; case 18: r = a | b; break; case 19: r = a ^ b; break;     /* & | ^ (ints / bools) */
 			}
 			st[n - 1] = r; sf[n - 1] = 0; break; }
 		default:
@@ -1326,13 +1590,52 @@ static int eval_core(int e, int *st, int *sf, int *pn) {
 #undef n
 }
 static int eval_v(int e, int *f) { eval(e); *f = expr_str; return expr_id; }    /* the value itself (lists: the handle) */
+static int eval_cond(int e) { int r = eval(e); return expr_str == VT_STR ? truth(expr_id, VT_STR) : r; }   /* `if s:` - a string is true when not empty */
+
+/* Ren'Py's substitution of a run-time string shown by a screen text: [[ -> [, [name], [a.b.c] (store variables and
+   object attributes by name), conversion flags !u !l !c (others ignored); what does not resolve stays as written */
+static void rt_subst(const char *val, char *out, int len) {
+	int o = 0;
+	while (*val && o < len - 1) {
+		if (val[0] == '[' && val[1] == '[') { out[o++] = '['; val += 2; continue; }
+		if (val[0] == '[') {
+			const char *q = strchr(val + 1, ']'); char nm[96]; int l = q ? (int)(q - val - 1) : -1;
+			if (q && l > 0 && l < (int)sizeof nm) {
+				memcpy(nm, val + 1, l); nm[l] = 0;
+				char flag = 0, *bang = strchr(nm, '!'); if (bang) { flag = bang[1]; *bang = 0; }
+				char *dot = strchr(nm, '.'); if (dot) *dot = 0;
+				int vi2 = var_by_name(nm), v = 0, f = 0, ok = vi2 >= 0;
+				if (ok) { v = vars[vi2]; f = var_str[vi2]; }
+				if (!ok && dot) { *dot = '.'; vi2 = var_by_name(nm); ok = vi2 >= 0; if (ok) { v = vars[vi2]; f = var_str[vi2]; } dot = NULL; }   /* a dotted store name */
+				while (ok && dot) {
+					char *a = dot + 1, *nx = strchr(a, '.'); if (nx) *nx = 0;
+					int sid = sx_find(a); if (sid < 0 || (f != VT_OBJ && f != VT_CLS)) { ok = 0; break; }
+					int rf; v = get_attr(v, f, sid, &rf); f = rf; dot = nx;
+				}
+				if (ok) {
+					char t[512]; const char *p = t;
+					if (f == VT_STR) p = str[v >= 0 && v < nstr ? v : nstr]; else v_str(v, f, t, sizeof t);
+					for (; *p && o < len - 1; p++) {
+						char c = *p;
+						if (flag == 'u' || (flag == 'c' && p == t)) c = (char)toupper((unsigned char)c); else if (flag == 'l') c = (char)tolower((unsigned char)c);
+						out[o++] = c;
+					}
+					if (flag == 'c' && f == VT_STR && o > 0) { }
+					val = q + 1; continue;
+				}
+			}
+		}
+		out[o++] = *val++;
+	}
+	out[o] = 0;
+}
 
 /* text with \x01<var>\x02 interpolations expanded */
 static void expand(const char *src, char *out, int len) {
 	int o = 0;
 	while (*src && o < len - 1) {
 		if (*src == 1) {
-			int isx = src[1] == 'e', v = atoi(src + 1 + isx);     /* \x01<var>\x02 or \x01e<expression>\x02 */
+			int sub = src[1] == 's', isx = src[1] == 'e' || sub, v = atoi(src + 1 + isx);     /* \x01<var>\x02, \x01e<expression>\x02, \x01s<expression>\x02 (substituted) */
 			while (*src && *src != 2) src++;
 			if (*src) src++;
 			char num[160]; const char *val = num;
@@ -1341,6 +1644,8 @@ static void expand(const char *src, char *out, int len) {
 			else if (v >= 0 && v < nvar && var_str[v] == 1) val = str[vars[v] >= 0 && vars[v] < nstr ? vars[v] : nstr];
 			else if (v >= 0 && v < nvar && var_str[v]) v_repr(vars[v], var_str[v], num, sizeof num, 0);
 			else snprintf(num, sizeof num, "%d", v >= 0 && v < nvar ? vars[v] : 0);
+			static char sb[1024];
+			if (sub && strchr(val, '[')) { rt_subst(val, sb, sizeof sb); val = sb; }
 			while (*val && o < len - 1) {       /* text tags inside a value ({w=0.5}, {b}): dropped; {{ is a brace */
 				if (val[0] == '{' && val[1] == '{') { out[o++] = '{'; val += 2; continue; }
 				if (val[0] == '{') { const char *q = strchr(val, '}'); if (q) { val = q + 1; continue; } }
@@ -1353,7 +1658,9 @@ static void expand(const char *src, char *out, int len) {
 static const char *xs(int sid) { static char b[4][256]; static int k; k = (k + 1) & 3; expand(str[sid >= 0 && sid < nstr ? sid : nstr], b[k], 256); return b[k]; }
 
 static void build_menu(int at);
-static void set_state(int s) { state = s; state_since = now_ms(); if (s == ST_MENU && code[interact_pc] == OP_MENU) build_menu(interact_pc); }
+static void scr_end_transient(void);
+static void set_state(int s) { if (s == ST_RUN && state != ST_RUN && state != ST_TITLE) scr_end_transient();     /* an interaction ended: transient screens go */
+	state = s; state_since = now_ms(); if (s == ST_MENU && code[interact_pc] == OP_MENU) build_menu(interact_pc); }
 static void interaction(void) { memcpy(prev, shown, sizeof shown); nprev = nshown; }
 static void file_path(int f, char *out, int n) { data_path(str[files[f].path], out, n); }
 
@@ -1420,7 +1727,7 @@ static const char *say_seg, *say_hold, *say_hold_seen; static unsigned say_hold_
 static const char *say_lim(void) {
 	say_hold = NULL;
 	if (skipping) return say_buf + strlen(say_buf);
-	int cps = prefs.cps, mult = 100;
+	int cps = say_cps_over ? say_cps_over : prefs.cps, mult = 100;
 	for (const char *q = say_buf; q < say_seg && *q;) {
 		if (*q != MK) { q++; continue; }
 		if (q[1] == 'p') cps = atoi(q + 2); else if (q[1] == 'q') mult = atoi(q + 2); else if (q[1] == 'P') { cps = prefs.cps; mult = 100; }
@@ -1447,8 +1754,14 @@ static const char *page_end(void) { int last = (say_page + 1) * say_ps; if (last
 /* pages share the lines evenly (5 lines in a 4-line box: 3 + 2, not 4 + a lone line). Text the game places freely
  * (what_style with its own position, e.g. STP's Princess) is not in the dialogue box: like Ren'Py it shows all at
  * once and grows downward (the on-screen guard slides it up); pages only when it is taller than the screen */
+static int say_scr(int c);
 static void say_paginate(void) {
 	const SayRow *r = say_row(say_char);
+	if (say_scr(say_char) >= 0 || (say_char >= 0 && say_char < nchar && chars[say_char].nvl && nvl_scr >= 0)) {
+		say_ps = nlines > 0 ? nlines : 1;     /* a game screen shows the line (Character(screen=), its nvl screen): it shows it
+		                                       * whole, like Ren'Py - no box pages (a page turn retyped the text and took a Cross) */
+		return;
+	}
 	if (r && r->y != -99999) {
 		int lh = fonts[say_font_cur].lineh, fit = lh > 0 ? (SCR_H - 4) / lh : 1; if (fit < 1) fit = 1;
 		int pages = (nlines + fit - 1) / fit; say_ps = pages > 1 ? (nlines + pages - 1) / pages : (nlines > 0 ? nlines : 1);
@@ -1456,6 +1769,8 @@ static void say_paginate(void) {
 	}
 	int pages = (nlines + box_page_lines - 1) / box_page_lines; say_ps = pages > 1 ? (nlines + pages - 1) / pages : box_page_lines;
 }
+static int scr_find(int id); static void scr_show(int id, int call, const int *pv, int np); static int scr_show_transient;
+static int say_scr(int c) { return c >= 0 && c < ncscr && cscr[c][0] >= 0 ? cscr[c][0] : -1; }
 static void start_say(int c, int text) {
 	say_char = c; say_text = text; say_page = 0; say_start = now_ms();
 	expand(str[text], say_buf, sizeof say_buf);
@@ -1464,7 +1779,22 @@ static void start_say(int c, int text) {
 	say_seg = say_buf; say_hold_seen = NULL;
 	for (const char *q = say_buf; *q;) { if (*q == MK) { if (q[1] == 'f') say_seg = q + 2; q = mk_step(q, NULL); } else q++; }   /* {fast} */
 	hist[hist_head].c = c; hist[hist_head].text = text; hist_head = (hist_head + 1) % HIST; if (nhist < HIST) nhist++;
+	say_cps_over = 0;
 	set_state(ST_SAY);
+	if (c >= 0 && c < nchar && chars[c].nvl && nvl_scr >= 0 && nvl_dvar >= 0 && nvl_dvar < nvar) {    /* the game's nvl screen */
+		gc_lock++;
+		int l = h_new(VT_LIST, -1, nvl_n);
+		for (int i = 0; i < nvl_n; i++) {
+			int e = h_new(VT_LIST, -1, 2), w = nvl_c[i] >= 0 && nvl_c[i] < nchar ? chars[nvl_c[i]].name : -1;
+			h_push(e, w >= 0 ? w : 0, w >= 0 ? VT_STR : VT_NONE); h_push(e, nvl_t[i], VT_STR); h_push(l, e, VT_LIST);
+		}
+		vars[nvl_dvar] = l; var_str[nvl_dvar] = VT_LIST; gc_lock--;
+		scr_show_transient = 1; scr_show(nvl_scr, 0, NULL, 0);
+	}
+	if (say_scr(c) >= 0) {        /* Character(screen=X): X shows the line (transient: gone when the say ends) */
+		int pv[6] = { cscr[c][1], chars[c].name >= 0 ? chars[c].name : 0, chars[c].name >= 0 ? VT_STR : VT_NONE, cscr[c][2], text, 1 };
+		scr_show_transient = 1; scr_show(cscr[c][0], 0, pv, 2);
+	}
 }
 static int say_has(char cmd) { for (const char *q = say_buf; *q;) { if (*q == MK) { if (q[1] == cmd) return 1; q = mk_step(q, NULL); } else q++; } return 0; }
 
@@ -1527,16 +1857,26 @@ static void input_begin_screen(int obj, const char *text, int maxlen, int allow,
 	lr_printf("input", "screen field opened (max %d)", in_max);
 	set_state(ST_INPUT);
 }
+static void input_set_text(int obj) {       /* value.set_text(text): Ren'Py calls it on every edit (the screen shows it live) */
+	static int c_set = -2; int rf;
+	tmp_s[ntmp_s = 0] = 0;
+	int sid = rs_new(in_buf, in_len); tmp_s[0] = sid; ntmp_s = 1;
+	int a = sid; unsigned char af = 1;
+	py_mcall(obj, VT_OBJ, "set_text", &c_set, &a, &af, 1, &rf);
+	ntmp_s = 0;
+}
+static void input_edited(void) {
+	if (!in_scr || !in_obj) return;
+	tmp_root[ntmp] = in_obj; tmp_rootf[ntmp++] = VT_OBJ;
+	int s0 = state; input_set_text(in_obj); state = s0;
+	if (ntmp) ntmp--;
+}
 static void input_done(void) {
 	if (in_scr) {          /* screen field: value.set_text(text), then value.enter(); the keyboard closes either way */
-		static int c_set = -2, c_enter = -2; int rf;
+		static int c_enter = -2; int rf;
 		int obj = in_obj; in_focus = in_focus_f = 0; in_scr = 0;
-		tmp_s[ntmp_s = 0] = 0;
-		int sid = rs_new(in_buf, in_len); tmp_s[0] = sid; ntmp_s = 1;
-		int a = sid; unsigned char af = 1;
 		tmp_root[ntmp] = obj; tmp_rootf[ntmp++] = VT_OBJ;
-		py_mcall(obj, VT_OBJ, "set_text", &c_set, &a, &af, 1, &rf);
-		ntmp_s = 0;
+		input_set_text(obj);
 		set_state(in_back);
 		py_mcall(obj, VT_OBJ, "enter", &c_enter, NULL, NULL, 0, &rf);
 		if (ntmp) ntmp--;
@@ -1551,24 +1891,50 @@ static void input_done(void) {
 	lr_printf("input", "%s", in_buf);
 	pc = interact_pc + 6; set_state(ST_RUN);
 }
-static void input_type(char ch) { if (in_len < in_max && in_ok_char(ch)) { in_buf[in_len++] = ch; in_buf[in_len] = 0; } }
+static void input_type(char ch) { if (in_len < in_max && in_ok_char(ch)) { in_buf[in_len++] = ch; in_buf[in_len] = 0; input_edited(); } }
+static void input_del(void) { if (in_len) { in_buf[--in_len] = 0; input_edited(); } }
 static void input_key(void) {
 	if (in_row < KB_ROWS) input_type(KB[in_row][in_col]);
 	else if (in_col < 4) input_type(' ');
-	else if (in_col < 8) { if (in_len) in_buf[--in_len] = 0; }
+	else if (in_col < 8) input_del();
 	else input_done();
 }
+static int s_focus_rect(float *y, float *h);
+/* the on-screen keyboard. Cells follow the menu font (native-size builds: big fonts, big cells; PSP: 26 x 16-18).
+ * A screen's own field (in_scr) keeps its screen visible and shows the text there as it is typed (set_text per
+ * edit, like Ren'Py): the keyboard is a panel at the bottom or top, away from the field; when it must cover the
+ * field it shows the text in its own top row. renpy.input keeps the full panel with its prompt. */
 static void draw_input(void) {
-	fill_rect(36, 22, SCR_W - 72, SCR_H - 44, 0xE0101010);
-	const char *pr = in_prompt >= 0 ? xs(in_prompt) : ""; const char *a[MAXLINES], *b[MAXLINES];
-	int n = wrap(FD, pr, SCR_W - 96, a, b); if (n > 3) n = 3;
-	for (int i = 0; i < n; i++) draw_line(FD, 48, 30 + i * fonts[FD].lineh, pr, a[i], b[i], 0xFFFFFFFF, 1);
-	int fy = 30 + (in_scr ? 0 : 3 * fonts[FD].lineh) + 4;
-	fill_rect(48, fy, SCR_W - 96, fonts[FD].lineh + 6, 0xFF303030);
-	char shown[72]; int sk = in_len > 60 ? in_len - 60 : 0; snprintf(shown, sizeof shown, "%s%s", in_buf + sk, (now_ms() / 400) & 1 ? "_" : " ");
-	draw_text(FD, 54, fy + 3, shown, NULL, 0xFFFFFFFF, 1);
-	int cw = 26, ch = 18, x0 = (SCR_W - 13 * cw) / 2, y0 = fy + fonts[FD].lineh + 14;
-	if (in_scr) ch = 16;
+	int cw = (int)text_w(&fonts[FU], "W", NULL) + 12, ch = fonts[FU].lineh + 4;
+	if (cw < 26) cw = 26;
+	if (ch < (in_scr ? 16 : 18)) ch = in_scr ? 16 : 18;
+	int rowh = fonts[FD].lineh + 6, helph = fonts[FU].lineh + 2, kbh = (KB_ROWS + 1) * (ch + 2) + helph;
+	int x0 = (SCR_W - 13 * cw) / 2, fy, y0, show_field = 1;
+	if (in_scr) {
+		float fyf = 0, fh = 0; int has = s_focus_rect(&fyf, &fh);
+		int top = has && fyf + fh / 2 > SCR_H / 2;                   /* the field in the lower half: the panel goes up */
+		int ph = kbh + 12;
+		int py = top ? 4 : SCR_H - 4 - ph;
+		show_field = !has || (fyf < py + ph + rowh + 8 && fyf + fh > py - rowh - 8);
+		if (show_field) { ph += rowh + 8; py = top ? 4 : SCR_H - 4 - ph; }
+		fill_rect(x0 - 8, py, 13 * cw + 16, ph, 0xE0101010);
+		fy = py + 6; y0 = fy + (show_field ? rowh + 8 : 0);
+		if (show_field) {
+			fill_rect(x0, fy, 13 * cw, rowh, 0xFF303030);
+			char shown[72]; int sk = in_len > 60 ? in_len - 60 : 0; snprintf(shown, sizeof shown, "%s%s", in_buf + sk, (now_ms() / 400) & 1 ? "_" : " ");
+			draw_text(FD, x0 + 6, fy + 3, shown, NULL, 0xFFFFFFFF, 1);
+		}
+	} else {
+		fill_rect(36, 22, SCR_W - 72, SCR_H - 44, 0xE0101010);
+		const char *pr = in_prompt >= 0 ? xs(in_prompt) : ""; const char *a[MAXLINES], *b[MAXLINES];
+		int n = wrap(FD, pr, SCR_W - 96, a, b); if (n > 3) n = 3;
+		for (int i = 0; i < n; i++) draw_line(FD, 48, 30 + i * fonts[FD].lineh, pr, a[i], b[i], 0xFFFFFFFF, 1);
+		fy = 30 + 3 * fonts[FD].lineh + 4;
+		fill_rect(48, fy, SCR_W - 96, rowh, 0xFF303030);
+		char shown[72]; int sk = in_len > 60 ? in_len - 60 : 0; snprintf(shown, sizeof shown, "%s%s", in_buf + sk, (now_ms() / 400) & 1 ? "_" : " ");
+		draw_text(FD, 54, fy + 3, shown, NULL, 0xFFFFFFFF, 1);
+		y0 = fy + fonts[FD].lineh + 14;
+	}
 	for (int r = 0; r <= KB_ROWS; r++) for (int col = 0; col < 13; col++) {
 		if (r == KB_ROWS && col != 0 && col != 4 && col != 8) continue;
 		int w = r < KB_ROWS ? cw : col == 8 ? 5 * cw : 4 * cw;
@@ -1607,6 +1973,9 @@ static void run(void) {
 	for (int guard = 0; state == ST_RUN && guard < 20000; guard++) {
 		if (pc < 0 || pc >= ncode) { if (sub_depth) { sub_done = 1; sub_rv = sub_rf = 0; return; } set_state(ST_END); return; }
 		int *c = &code[pc];
+#ifdef VN_HOST
+		{ static int tr = -1; if (tr < 0) tr = getenv("VNHOST_TRACE") != NULL; if (tr) fprintf(stderr, "trace pc=%d op=%d %d %d %d\n", pc, c[0], c[1], c[2], c[3]); }
+#endif
 		switch (c[0]) {
 		case OP_SAY: {
 			int na = c[3];
@@ -1643,6 +2012,7 @@ static void run(void) {
 		case OP_HIDE: { AtlBase *b = atl_base_of(c[1], c[2]); if (b) b->valid = 0; }
 			{ int i = find_shown(shown, nshown, c[1], c[2]); if (i >= 0) { memmove(&shown[i], &shown[i + 1], (nshown - i - 1) * sizeof(Shown)); nshown--; } pc += 3; break; }
 		case OP_WITH: pc += 5;
+			if (act_mode) break;          /* renpy.transition() in a screen action: the action goes on (no dissolve) */
 			if (c[1] == 3 && !skipping) { interaction(); pause_click = 0; pause_until = now_ms() + c[2]; interact_pc = pc - 5; set_state(ST_PAUSE); return; }
 			if (c[1] && c[1] != 3 && !skipping) { start_trans(c[1], c[2], c[3], c[4]); return; }
 			interaction(); break;
@@ -1676,8 +2046,8 @@ static void run(void) {
 			set_state(ST_MOVIE); return;
 		case OP_JUMP: pc = c[1]; break;
 		case OP_CALL: if (sp < 64) stack[sp++] = pc + 2; pc = c[1]; break;
-		case OP_RETURN: if (sp == 0) { set_state(ST_END); lr_milestone("end"); return; } pc = stack[--sp]; break;
-		case OP_JMPF: pc = eval(c[1]) ? pc + 3 : c[2]; break;
+		case OP_RETURN: if (sp == 0) { if (boot_phase) { boot_next(); return; } set_state(ST_END); lr_milestone("end"); return; } pc = stack[--sp]; break;
+		case OP_JMPF: pc = eval_cond(c[1]) ? pc + 3 : c[2]; break;
 		case OP_SCREEN: if (scr_op(c)) return; pc += 4 + 2 * c[3]; break;
 		case OP_SET: if (c[1] < nvar) {
 			int v = eval(c[2]);
@@ -1692,7 +2062,7 @@ static void run(void) {
 			eval(c[1]); vm_call_req = 0;
 			if (vm_target >= 0) { pc = vm_target; vm_target = -1; } else pc += 2;
 			break;
-		case OP_FRCLR: vm_frames_clear(); pc += 1; break;
+		case OP_FRCLR: vm_frames_clear(); s_leave_call(); pc += 1; break;     /* renpy.jump / call from Python: the interaction ends (called screens go away) */
 		case OP_PRET:                /* end of a game function / method: back to call_sub() or the VM-level caller */
 			if (nvf && sub_depth == vfr[nvf - 1].sd) { nvf--; fr_top = fr_base; fr_base = vfr[nvf].base; pc = vfr[nvf].ret_pc; break; }
 			if (sub_depth) { if (c[1] >= 0) { eval(c[1]); sub_rv = expr_id; sub_rf = expr_str; } else { sub_rv = 0; sub_rf = 0; } sub_done = 1; return; }
@@ -2137,7 +2507,7 @@ static int load_game(int slot, int older) {
 		}
 		mus.fi = rd_i(&r); mus.fo = rd_i(&r); mus.loop = rd_i(&r); if (!mus.n) mus.valid = 0;
 		/* variables: this build's defaults first, then the saved ones by name (persistent.* untouched) */
-		for (int i = 0; i < nvar; i++) if (!(is_pers && is_pers[i])) { vars[i] = var_init[i]; var_str[i] = var_str_init[i]; if (var_str_init[i] >= 2) var_list_reset(i); }
+		for (int i = 0; i < nvar; i++) if (!(is_pers && is_pers[i])) { vars[i] = var_init[i]; var_str[i] = var_str_init[i]; if (var_str_init[i] == 2 || var_str_init[i] == 3) var_list_reset(i); }
 		py_run_init();                      /* object defaults (variables the save does not have keep them) */
 		gc_lock++;
 		if (h.version >= 5 && rd_graph(&r, &miss) < 0) r.bad = 1;
@@ -2210,7 +2580,21 @@ static void deferred_writes(void) {
 static void list_add(const char *t, int v) { if (list.n < 16) { snprintf(list.buf[list.n], LISTBUF, "%s", t); list.text[list.n] = list.buf[list.n]; list.val[list.n] = v; list.n++; } }
 static void list_reset(int top) { list.n = 0; list.sel = 0; list.top = top; }
 
+static void open_title_now(void);
+static void boot_run(int phase, int at) {
+	boot_phase = phase; vm_frames_clear(); sp = 0; pc = at; nshown = nprev = 0; say_char = say_text = -1;
+	lr_printf("note", "boot: %s", phase == 1 ? "splashscreen" : "before_main_menu");
+	set_state(ST_RUN);
+}
+static void boot_next(void) {         /* a special label returned */
+	if (boot_phase == 1 && boot_bmm_pc >= 0) { boot_run(2, boot_bmm_pc); return; }
+	boot_phase = 0; scr_reset(); open_title_now();
+}
 static void open_title(void) {
+	if (boot_bmm_pc >= 0 && !boot_phase) { boot_run(2, boot_bmm_pc); return; }
+	boot_phase = 0; open_title_now();
+}
+static void open_title_now(void) {
 	list_reset(110);
 	list_add("Start", 1); list_add("Load", 2); list_add("Preferences", 3); list_add("Quit", 4);
 	nshown = 0; nprev = 0; vn_clip_stop(0); pend_music.valid = 0; cut_file = -1;
@@ -2290,7 +2674,7 @@ static void go_back(void) {
 /* ------------------------------------------------------------------------------------------------ transitions */
 static void render_prev_to_snapshot(void) {
 	sceGuStart(GU_DIRECT, gu_list);
-	sceGuDrawBufferList(GU_PSM_8888, (void *)SNAP_OFF, BUF_W);
+	gu_set_fb((void *)SNAP_OFF);
 	sceGuClearColor(0xFF000000); sceGuClear(GU_COLOR_BUFFER_BIT);
 	draw_scene(prev, nprev);
 	sceGuFinish(); sceGuSync(0, 0);
@@ -2334,7 +2718,7 @@ static int box_top(void) { int h = box_h(); return skin.layout ? gy + (gh - h) *
 /* the dialogue column for character c: font, left x, width, text alignment (permil) and top y */
 static SayCol say_col(int c, int by) {
 	SayCol k; const SayRow *r = say_row(c);
-	k.font = r && r->font >= 0 && r->font < 12 && fonts[r->font].n ? fsz(r->font) : FD;
+	k.font = r && r->font >= 0 && r->font < MAXFONT && fonts[r->font].n ? fsz(r->font) : FD;
 	k.x = skin.layout ? gx + skin.dlg_x : 16; k.w = say_wrap_w; k.y = skin.layout ? by + skin.dlg_y : by + 6;
 	k.align = skin.layout ? skin.dlg_xa : 0;
 	k.color = skin.layout ? skin.text_col | 0xFF000000 : 0xFFFFFFFF;
@@ -2426,7 +2810,14 @@ static void draw_nvl(void) {
 	}
 	text_outline = 0;
 }
+static int afm_mode(void) {         /* the PSP setting, else medium speed while the game turned auto-forward on */
+	if (prefs.afm) return prefs.afm;
+	if (afm_var == -2) afm_var = var_by_name("preferences.afm_enable");
+	return afm_var >= 0 && afm_var < nvar && vars[afm_var] && !var_str[afm_var] ? 2 : 0;
+}
 static void draw_box(int c, int text) {
+	if (say_scr(c) >= 0 && text == say_text && scr_find(cscr[c][0]) >= 0) return;     /* its own say screen shows it */
+	if (c >= 0 && c < nchar && chars[c].nvl && nvl_scr >= 0 && text == say_text && scr_find(nvl_scr) >= 0) return;
 	if (c >= 0 && c < nchar && chars[c].nvl && text == say_text && nvl_n) { draw_nvl(); return; }
 	int bh = box_h(), by = box_top();
 	SayCol k = say_col(c, by); unsigned tc = k.color;
@@ -2436,7 +2827,7 @@ static void draw_box(int c, int text) {
 		const char *nm = xs(chars[c].name);
 		if (*nm && (chars[c].color >> 24)) {          /* a fully transparent name colour hides the name (who_color #rrggbb00) */
 			set_outline(c, 1);
-			const SayRow *r = say_row(c); int fn = r && r->who_font >= 0 && r->who_font < 12 && fonts[r->who_font].n ? r->who_font : FN;
+			const SayRow *r = say_row(c); int fn = r && r->who_font >= 0 && r->who_font < MAXFONT && fonts[r->who_font].n ? r->who_font : FN;
 			if (skin.layout) {
 				const int *bd = skin.nb; float tw = text_w(&fonts[fn], nm, NULL);
 				float w = skin.nb_w > tw + bd[0] + bd[2] ? skin.nb_w : tw + bd[0] + bd[2], h = LH(fn) + bd[1] + bd[3];
@@ -2468,7 +2859,7 @@ static void draw_box(int c, int text) {
 			if (k.y + (i + 1) * LH(k.font) > SCR_H + 2 && clip_seen != say_text * 64 + say_page) { clip_seen = say_text * 64 + say_page; clip_lines++; }
 		}
 		if ((lim >= page_end() || say_hold) && ((now_ms() / 400) & 1)) fill_rect(SCR_W - 16, by + bh - 10, 6, 6, tc);
-		if (prefs.afm) draw_text(FU, SCR_W - 50, by + 2, "Auto", NULL, 0xA0FFFFFF, 0);
+		if (afm_mode()) draw_text(FU, SCR_W - 50, by + 2, "Auto", NULL, 0xA0FFFFFF, 0);
 	} else if (text >= 0) {
 		const char *a[MAXLINES], *b[MAXLINES]; const char *t = text == menu_caption ? menu_cap_text() : xs(text); int n = wrap(k.font, t, k.w, a, b);
 		const SayRow *r = say_row(c); int free_ = r && r->y != -99999, nmax = free_ ? n : box_lines;      /* free text shows whole */
@@ -2677,7 +3068,7 @@ static void render(void) {
 	frame_no++; ntxr = 0; txr_prio = 0;
 	void *buf = pspurp_flip_next_draw(&flip);
 	sceGuStart(GU_DIRECT, gu_list);
-	sceGuDrawBufferList(GU_PSM_8888, pspurp_flip_vram_off(buf), BUF_W);
+	gu_set_fb(pspurp_flip_vram_off(buf));
 	sceGuClearColor(0xFF000000); sceGuClear(GU_COLOR_BUFFER_BIT);
 	int over = state == ST_SYS || state == ST_SLOTS || state == ST_PREFS || state == ST_HISTORY;
 	int title = state == ST_TITLE || (over && back_state == ST_TITLE);
@@ -2767,7 +3158,7 @@ static void render(void) {
 }
 
 /* ------------------------------------------------------------------------------------------------ input */
-static unsigned pad_now, pad_prev, rep_t;
+static unsigned pad_now, pad_prev, rep_t; static int pad_ly = 128;
 static int pressed(unsigned b) { return (pad_now & b) && !(pad_prev & b); }
 static void list_nav(void) {
 	if (!list.n) return;
@@ -2776,6 +3167,17 @@ static void list_nav(void) {
 }
 
 #include "screen.c"
+static int scr_shown_name(int nm) {      /* renpy.get_screen("name"): a screen of that name is shown */
+	if (nm < 0 || nm >= nstr) return 0;
+	for (int i = 0; i < nsshown; i++) if (!strcmp(str[sdefs[sshown[i].scr].name], str[nm])) return 1;
+	return 0;
+}
+#ifdef VN_HOST
+int vnhost_screen_shown(const char *nm) {     /* host scripts: waitscreen / waitnoscreen */
+	for (int i = 0; i < nscr; i++) if (sdefs[i].root >= 0 && !strcmp(str[sdefs[i].name], nm)) return scr_find(i) >= 0;
+	return 0;
+}
+#endif
 
 #ifdef VN_SUSPEND_TEST
 /* debug build: L + R + Select = a fake sleep (audio files closed, 1.5 s parked, then the resume path) */
@@ -2823,7 +3225,7 @@ static void pers_load(void) {
 			if (!rd_val(&r, &v, &t)) { miss++; continue; }
 			for (int i = 0; i < nvar; i++) if (is_pers[i] && !strcmp(str[var_name[i]], nm)) {
 				vars[i] = v; var_str[i] = (unsigned char)t;
-				if (t == 0 || t == 1 || t == 4) { var_init[i] = v; var_str_init[i] = (unsigned char)t; }
+				if (t == 0 || t == 1 || t == 4 || t == 8) { var_init[i] = v; var_str_init[i] = (unsigned char)t; }
 				n++;
 			}
 		}
@@ -2900,8 +3302,8 @@ static int watchdog_main(SceSize a, void *b) {
 }
 
 static void begin_game(void) {
-	for (int i = 0; i < nvar; i++) if (!is_pers || !is_pers[i]) { if (var_str_init[i] >= 2) var_list_reset(i); else { vars[i] = var_init[i]; var_str[i] = var_str_init[i]; } }
-	vm_frames_clear(); in_focus = in_focus_f = 0;
+	for (int i = 0; i < nvar; i++) if (!is_pers || !is_pers[i]) { if (var_str_init[i] == 2 || var_str_init[i] == 3) var_list_reset(i); else { vars[i] = var_init[i]; var_str[i] = var_str_init[i]; } }
+	vm_frames_clear(); in_focus = in_focus_f = 0; boot_phase = 0;
 	py_run_init();
 	scr_reset();
 	sp = 0; nshown = nprev = 0; memset(atl_base, 0, sizeof atl_base); pc = start_pc; nhist = 0; box_hidden = 0; voice_n = 0; nvl_n = 0; cam_prog = -1; say_char = say_text = -1;
@@ -2931,7 +3333,7 @@ static volatile unsigned suspends, resumes;     /* power callback counts */
 static void update(void) {
 	SceCtrlData pad; sceCtrlPeekBufferPositive(&pad, 1);
 	pspurp_remote_apply(&pad);
-	pad_prev = pad_now; pad_now = pad.Buttons;
+	pad_prev = pad_now; pad_now = pad.Buttons; pad_ly = pad.Ly;
 	unsigned quit = PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER | PSP_CTRL_START;
 	if ((pad_now & quit) == quit) { exit_requested = 1; return; }
 #ifdef VN_SUSPEND_TEST
@@ -2955,6 +3357,13 @@ static void update(void) {
 	mem_low();                                             /* the floors are polled every 250 ms (frees at MEM_SOFT) */
 	deferred_writes();
 	for (int c = 0; c < VN_CLIPS; c++) if (clip_queue[c] >= 0 && !vn_clip_busy(c)) { int f = clip_queue[c]; clip_queue[c] = -1; sound_play(c, f, 0); }
+#ifdef VN_HOST
+	if (vnh_jump[0]) { int t = label_by_name(vnh_jump); fprintf(stderr, "vnhost: jump %s -> %d\n", vnh_jump, t); vnh_jump[0] = 0; if (t >= 0) { s_goto(t); return; } }
+#endif
+	if (novlf && (state == ST_SAY || state == ST_PAUSE || state == ST_MENU || state == ST_SCREEN)) {   /* overlay functions: once per interaction */
+		static unsigned ovl_since = 1;
+		if (state_since != ovl_since) { ovl_since = state_since; int s0 = state, p0 = pc; for (int i = 0; i < novlf && state == s0 && pc == p0; i++) scr_run_actions(ovlf[i]); }
+	}
 	if (scr_input()) return;                               /* screen.c: timers, keys, focus */
 	int adv = pressed(PSP_CTRL_CROSS) || skipping;
 	unsigned el = now_ms() - state_since;
@@ -2974,10 +3383,10 @@ static void update(void) {
 				say_seg = mk_step(say_hold, NULL); say_start = now_ms(); break;
 			}
 			if (!adv && shown_all && !more_pages && say_has('n')) adv = 1;                    /* {nw} */
-			if (!adv && prefs.afm && (shown_all || say_hold) && !vn_stream_playing(VN_VOICE)) {
+			if (!adv && afm_mode() && (shown_all || say_hold) && !vn_stream_playing(VN_VOICE)) {
 				static const int base[4] = { 0, 3000, 1800, 900 };
 				int nch = 0; for (const char *q = say_seg; q < lim && *q;) { if (*q == MK) { q = mk_step(q, NULL); continue; } utf8(&q); nch++; }
-				unsigned wait = base[prefs.afm & 3] + (unsigned)nch * (prefs.afm == 1 ? 40 : prefs.afm == 2 ? 25 : 12);
+				int am = afm_mode(); unsigned wait = base[am & 3] + (unsigned)nch * (am == 1 ? 40 : am == 2 ? 25 : 12);
 				if (now_ms() - say_start >= (prefs.cps ? (unsigned)nch * 1000 / prefs.cps : 0) + wait) adv = 1;
 			}
 			if (adv && el > 100) {
@@ -3073,7 +3482,7 @@ static void update(void) {
 		if (pressed(PSP_CTRL_LEFT)) in_col = in_row == KB_ROWS ? (in_col < 4 ? 8 : in_col < 8 ? 0 : 4) : (in_col + 12) % 13;
 		if (pressed(PSP_CTRL_RIGHT)) in_col = in_row == KB_ROWS ? (in_col < 4 ? 4 : in_col < 8 ? 8 : 0) : (in_col + 1) % 13;
 		if (pressed(PSP_CTRL_CROSS)) { input_key(); if (state == ST_RUN) run(); }
-		else if (pressed(PSP_CTRL_CIRCLE) || pressed(PSP_CTRL_SQUARE)) { if (in_len) in_buf[--in_len] = 0; }
+		else if (pressed(PSP_CTRL_CIRCLE) || pressed(PSP_CTRL_SQUARE)) input_del();
 		else if (pressed(PSP_CTRL_TRIANGLE)) input_type(' ');
 		else if (pressed(PSP_CTRL_START)) { input_done(); if (state == ST_RUN) run(); }
 		break;
@@ -3192,6 +3601,7 @@ static void gu_init(void) {
 
 int main(int argc, char *argv[]) {
 	scePowerSetClockFrequency(333, 333, 166);
+	sceCtrlSetSamplingMode(1);          /* PSP_CTRL_MODE_ANALOG: the stick scrolls screen viewports */
 	srand(sceKernelGetSystemTimeLow());
 	pspSdkDisableFPUExceptions();
 	lr_measure_heap_kb();
@@ -3221,7 +3631,10 @@ int main(int argc, char *argv[]) {
 	vm_list("at start");
 	vm_note("start");
 	unsigned heap_kb = lr_heap_kb_value();
-	tex_budget = heap_kb > 40000 ? 24u << 20 : 6u << 20;          /* 64 MB model: 24 MB of textures (STP peaks at 24 MB heap with 16), 32 MB: 6 MB */
+	tex_budget = heap_kb > 40000 ? 24u << 20 : 6u << 20;
+#ifdef VN_HOST
+	tex_budget = 1u << 30;                                         /* host (original scale): no texture budget */
+#endif          /* 64 MB model: 24 MB of textures (STP peaks at 24 MB heap with 16), 32 MB: 6 MB */
 	{
 		char p[320]; int l; snprintf(p, sizeof p, "%s/autoplay.txt", game_dir); unsigned char *a = slurp(p, &l);
 		if (a) { autoplay_ms = atoi((char *)a); const char *sp2 = strchr((char *)a, ' '); autoplay_skip = sp2 ? atoi(sp2 + 1) : 0; free(a); }
@@ -3236,7 +3649,9 @@ int main(int argc, char *argv[]) {
 		 * peaks (STP: 8 MB outside textures at its peak); never above the model default, never below 6 MB */
 		struct mallinfo mi = mallinfo(); unsigned left = heap_kb * 1024u > (unsigned)mi.uordblks ? heap_kb * 1024u - mi.uordblks : 0;
 		unsigned cap = left > (12u << 20) ? left - (12u << 20) : 0;
+#ifndef VN_HOST
 		if (cap < tex_budget) tex_budget = cap < (6u << 20) ? 6u << 20 : cap;
+#endif
 	}
 	py_setup(lr_heap_kb_value());
 	pers_load();
@@ -3265,7 +3680,7 @@ int main(int argc, char *argv[]) {
 	pspurp_remote_start(0);
 	vm_note("remote");
 	lr_milestone("booted");
-	open_title();
+	if (boot_splash_pc >= 0) boot_run(1, boot_splash_pc); else open_title();
 	unsigned last_stats = now_ms();
 	{ SceUID w = sceKernelCreateThread("vn watchdog", watchdog_main, 0x18, 0x2000, PSP_THREAD_ATTR_USER, NULL); if (w >= 0) sceKernelStartThread(w, 0, NULL); }
 	lr_printf("mem", "after_init free_kb=%u max_kb=%u (the HOME menu overlay needs a 272 KB block)", (unsigned)sceKernelTotalFreeMemSize() / 1024, (unsigned)sceKernelMaxFreeMemSize() / 1024);

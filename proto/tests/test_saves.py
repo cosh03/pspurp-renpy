@@ -46,7 +46,8 @@ def build(tmp, name, src):
     assert r.returncode == 0, r.stderr[-2000:]
     b = (tmp / name / 'out' / 'script.bin').read_bytes()
     i = b.rfind(b'LFP1'); n = struct.unpack_from('<I', b, i + 4)[0]
-    assert i + 8 + 4 * n == len(b), 'LFP1 must be the last section'
+    j = i + 8 + 4 * n
+    assert j == len(b) or b[j:j + 4] in (b'BOOT', b'CSCR', b'NVLS', b'OVLF'), 'LFP1 must be the last section older players read (only kc-engine sections after it)'
     fps = struct.unpack_from(f'<{n}I', b, i + 8)
     names = re.findall(r'^\s*\d+ \S+ label ([\w.]+):', (tmp / name / 'out' / 'code.txt').read_text(), re.M)
     assert len(names) == n, (names, n)

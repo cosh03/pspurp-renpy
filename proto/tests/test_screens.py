@@ -94,7 +94,7 @@ def main():
     b = (out / 'screens.bin').read_bytes()
     assert b[:4] == b'RSC1'
     nscr, nnode, nact, nf, mmv, rv, mm = struct.unpack_from('<7i', b, 4)
-    assert nf == 50, nf
+    assert nf == 51, nf
     assert mm >= 0, 'game main menu not used:\n' + rep
     assert 'pick ' in rep and 'tick ' in rep, rep
     for name in ('pick', 'tick', 'main_menu'):
