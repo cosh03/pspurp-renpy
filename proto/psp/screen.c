@@ -50,8 +50,8 @@ typedef struct { int scr, call; unsigned t0; int layer, during, transient, seria
 static SShown sshown[MAXSS]; static int nsshown;
 static int scr_resume_pc = -1, scr_focus = -1, scr_title_on, scr_auto_n;
 /* focusables of the current layout pass */
-#define MAXFOC 96
-typedef struct { int node, imap, scr; float x, y, w, h; int key, nl, lv[2], lval[2], lf[2], vp; float vy, vh; } SFoc;   /* vp: the viewport node it scrolls in (-1), vy / vh its visible band */    /* key, lv..: a `for` repetition */
+#define MAXFOC 320
+typedef struct { int node, imap, scr; float x, y, w, h; int key, nl, lv[2], lval[2], lf[2], vp, grp; float vy, vh; } SFoc;   /* grp: focus group (the outermost viewport, shared by copies; -1 none) */   /* vp: the viewport node it scrolls in (-1), vy / vh its visible band */    /* key, lv..: a `for` repetition */
 static SFoc sfoc[MAXFOC]; static int nsfoc;
 /* screen `for` loops: the repetition being laid out (focus key) and the loop variables' values (restored before a
  * button's actions run, as Ren'Py evaluates them at render time) */
@@ -69,6 +69,15 @@ static void open_sys(void);
 
 static unsigned char *s_hasset;
 static float *s_vscroll;          /* per viewport node: scrolled distance (screen px), 0 when its screen is shown */
+/* per node: the viewport whose scroll it uses. The same `viewport` line reached through `use` from another screen
+ * (the converter numbers viewport lines: EXT vp = 2 + line) shares one scroll: a called screen that `use`s the shown
+ * one (chat_simulated_delay over chatroom) scrolls with it instead of showing a copy at another offset */
+static int *s_vcanon;
+#define SV(i) s_vscroll[s_vcanon ? s_vcanon[i] : (i)]
+static int s_vp_top = -1;         /* the outermost viewport being laid out (focus group) */
+static int s_stick_vp = -1;       /* the viewport (canon) the stick scrolled: the focus moves into its visible band */
+static int s_pass_first;          /* first focus entry of the screen being laid out (copies of earlier ones replace them) */
+static int s_hid_id = -1, s_hid_focus = -1, s_hid_key, s_hid_follow;      /* the last screen hidden and the focus then */
 static int s_vp_cur = -1; static float s_vp_y, s_vp_h;      /* the viewport being laid out */
 static float *s_vp_range, *s_vp_page; static unsigned *s_vp_seen, s_pass_no;
 static void s_vp_adjust(int ni, int adj, float h, float mx);
@@ -93,6 +102,26 @@ static int s_imgx(int ni, int hov) {      /* hov: an imagebutton's hover picture
 	return -1;
 }
 static int s_img(int ni) { return s_imgx(ni, 0); }
+static int *s_vc_first, *s_vc_scr, s_vc_n;
+static void s_vcanon_walk(int ni, int scr, int depth) {
+	if (ni < 0 || ni >= nsnode || depth > 80) return;
+	int v = sxs[ni].vp - 2;
+	if (v >= 0 && v < s_vc_n) {
+		if (s_vc_first[v] < 0) { s_vc_first[v] = ni; s_vc_scr[v] = scr; }
+		else if (s_vc_scr[v] != scr) s_vcanon[ni] = s_vc_first[v];
+	}
+	for (int k = 0; k < snodes[ni].nkids; k++) s_vcanon_walk(snodes[ni].kid0 + k, scr, depth + 1);
+}
+static void s_vcanon_build(void) {
+	s_vcanon = malloc((nsnode + 1) * sizeof(int));
+	if (!s_vcanon) return;
+	for (int i = 0; i <= nsnode; i++) s_vcanon[i] = i;
+	int mx = 0; for (int i = 0; i < nsnode; i++) if (sxs && sxs[i].vp - 2 >= mx) mx = sxs[i].vp - 1;
+	if (!mx || !sxs) return;
+	s_vc_n = mx; s_vc_first = malloc(mx * sizeof(int)); s_vc_scr = malloc(mx * sizeof(int));
+	if (s_vc_first && s_vc_scr) { for (int i = 0; i < mx; i++) s_vc_first[i] = -1; for (int i = 0; i < nscr; i++) s_vcanon_walk(sdefs[i].root, i, 0); }
+	free(s_vc_first); free(s_vc_scr); s_vc_first = s_vc_scr = NULL;
+}
 static void scr_load(void) {
 	char path[320]; int len;
 	data_path("screens.bin", path, sizeof path);
@@ -135,6 +164,7 @@ static void scr_load(void) {
 	}
 	s_timer_t0 = calloc(nsnode + 1, 4);
 	s_hasset = calloc(nsnode + 1, 1); s_vscroll = calloc(nsnode + 1, sizeof(float));
+	s_vcanon_build();
 	s_vp_range = calloc(nsnode + 1, sizeof(float)); s_vp_page = calloc(nsnode + 1, sizeof(float)); s_vp_seen = calloc(nsnode + 1, sizeof(unsigned));
 	s_vp_lh = calloc(nsnode + 1, sizeof(float)); s_vp_lr = calloc(nsnode + 1, sizeof(float)); s_vp_ser = calloc(nsnode + 1, sizeof(int)); s_vp_drawn = calloc(nsnode + 1, 1); s_vp_box = calloc(nsnode * 4 + 4, sizeof(float));
 	for (int i = 0; i < nscr; i++) if (sdefs[i].root >= 0 && sdefs[i].root < nsnode) s_mark_sets(sdefs[i].root);
@@ -158,6 +188,7 @@ static void scr_hide(int id) {
 	int i = scr_find(id);
 	if (i < 0) return;
 	memmove(&sshown[i], &sshown[i + 1], (nsshown - i - 1) * sizeof(SShown)); nsshown--;
+	s_hid_id = id; s_hid_focus = scr_focus; s_hid_key = scr_focus_key; s_hid_follow = s_follow;
 	scr_focus = -1;
 	int r = id >= 0 && id < nscr ? sdefs[id].root : -1;
 	if (r >= 0 && sxs && sxs[r].onhide > 0 && !s_hide_quiet) scr_run_actions_from_code(sxs[r].onhide);     /* on "hide" */
@@ -177,6 +208,11 @@ static void scr_scene(int layer) { for (int i = nsshown - 1; i >= 0; i--) if (ss
 static int s_call_tag[8], s_ncall_tag;
 static int scr_tag_key(int id) { return sdefs[id].tag >= 0 ? sdefs[id].tag : sdefs[id].name; }
 static int scr_tag_eq(int a, int b) { return a == b || !strcmp(str[a], str[b]); }
+static void s_vscroll_clear(int ni, int depth) {     /* a newly shown screen's own viewports start at the top */
+	if (ni < 0 || ni >= nsnode || depth > 80) return;
+	if (sxs && sxs[ni].vp && (!s_vcanon || s_vcanon[ni] == ni)) s_vscroll[ni] = 0;
+	for (int k = 0; k < snodes[ni].nkids; k++) s_vscroll_clear(snodes[ni].kid0 + k, depth + 1);
+}
 static void scr_show(int id, int call, const int *pv, int np) {
 	if (id < 0 || id >= nscr || sdefs[id].root < 0) return;
 	SDef *d = &sdefs[id];
@@ -194,8 +230,11 @@ static void scr_show(int id, int call, const int *pv, int np) {
 	sshown[at].transient = scr_show_transient; scr_show_transient = 0; sshown[at].serial = ++s_serial; nsshown++;
 	scr_show_layer = SS_SCREENS;
 	reset_timers(d->root);
-	if (s_vscroll) memset(s_vscroll, 0, nsnode * sizeof(float));
-	scr_focus = -1; s_follow = 0;
+	/* the same screen again (called again after its interaction ended, or re-shown): Ren'Py's replacement keeps the
+	 * viewports' state; here also the focus (a chat that calls its delay screen every message kept losing both) */
+	if (s_hid_id == id && s_hid_focus >= 0) { scr_focus = s_hid_focus; scr_focus_key = s_hid_key; s_follow = s_hid_follow; }
+	else { if (s_vscroll) s_vscroll_clear(d->root, 0); scr_focus = -1; s_follow = 0; }
+	s_hid_id = -1;
 	if (d->root >= 0 && sxs && sxs[d->root].onshow > 0 && s_nonshow < 8) s_onshow_q[s_nonshow++] = sxs[d->root].onshow;
 	lr_printf("screen", "show %s%s", str[d->name], call ? " (call)" : "");
 }
@@ -236,7 +275,34 @@ static float sv(int v, float full, float dflt) {
 	if (v > S_FRAC / 2) return (v - S_FRAC) / 10000.f * full;
 	return (float)v;
 }
-static int s_cond(const SNode *n) { return n->type != T_SET && (n->cond < 0 || eval_cond(n->cond)); }
+/* per screen pass memo of node conditions and `for` lists (kind 1 / 2) by node and loop repetition: a pass asked
+ * the same `if` of a node many times (every measure of every ancestor), a third of a chat frame. Values only change
+ * between passes (screen python runs at the start of one). The memo is on while scr_pass runs (s_mc_on). */
+static unsigned s_mc_gen = 1; static int s_mc_on, s_mc_off;
+#define S_VM_N 4096
+typedef struct { unsigned gen; int ni, key, kind, v, f; } SVMemo;
+static SVMemo *s_vm;
+static SVMemo *s_vm_get(int kind, int ni, int *hit) {
+	*hit = 0;
+	if (!s_mc_on || s_mc_off || (debug_flags & 0x10000)) return NULL;
+	if (!s_vm) { s_vm = calloc(S_VM_N, sizeof *s_vm); if (!s_vm) return NULL; }
+	unsigned h = (((unsigned)ni * 0x9E3779B1u ^ (unsigned)s_key * 0x85EBCA77u ^ (unsigned)kind) * 0x165667B1u) >> 20;
+	for (int p = 0; p < 16; p++) {
+		SVMemo *m = &s_vm[(h + p) & (S_VM_N - 1)];
+		if (m->gen != s_mc_gen) { m->gen = s_mc_gen; m->ni = ni; m->key = s_key; m->kind = kind; return m; }   /* caller fills v / f */
+		if (m->ni == ni && m->key == s_key && m->kind == kind) { *hit = 1; return m; }
+	}
+	return NULL;
+}
+static int s_cond(const SNode *n) {
+	if (n->type == T_SET) return 0;
+	if (n->cond < 0) return 1;
+	int hit; SVMemo *m = s_vm_get(1, (int)(n - snodes), &hit);
+	if (hit) return m->v;
+	int r = eval_cond(n->cond) != 0;
+	if (m) { m->v = r; m->f = 0; }
+	return r;
+}
 /* screen python (`$ x = ...`, T_SET): Ren'Py runs it while it evaluates the screen, before layout, in document
  * order; a set inside a hidden container (its condition false) doesn't run. s_hasset: the subtree holds a T_SET */
 static int s_mark_sets(int ni) {
@@ -400,6 +466,9 @@ static const char *s_input_text(const SNode *n, int *objp) {
 	int rf, r = py_mcall(obj, f, "get_text", &c_get, NULL, NULL, 0, &rf);
 	v_str(r, rf, b[k], sizeof b[k]);
 	if (rf == 0 && r == 0) b[k][0] = 0;
+	if (state == ST_INPUT && in_scr && obj == in_obj) {        /* the field being typed in: a blinking caret (Ren'Py draws one) */
+		size_t l = strlen(b[k]); if (l + 2 < sizeof b[k]) { b[k][l] = (now_ms() / 400) & 1 ? '_' : ' '; b[k][l + 1] = 0; }
+	}
 	return b[k];
 }
 static const SExt *s_x(const SNode *n);
@@ -407,10 +476,24 @@ static int s_say_node(const SNode *n) {     /* a `what` text of the say / nvl sc
 	return s_x(n)->sayw && (state == ST_SAY || back_state == ST_SAY) && say_text >= 0 && (say_scr(say_char) >= 0 ||
 	       (say_char >= 0 && say_char < nchar && chars[say_char].nvl && nvl_scr >= 0));
 }
+/* a pass asks a text node's (interpolated) text at every measure and draw: memoized per pass (kind 3), the strings
+ * kept in an arena that is reused by the next pass */
+#define S_TA_SIZE 32768
+static char *s_tarena; static int s_tused; static unsigned s_tgen;
 static const char *s_text(const SNode *n) {
 	if (n->type == T_INPUT) return s_input_text(n, NULL);
+	int hit = 0; SVMemo *m = n->text >= 0 ? s_vm_get(3, (int)(n - snodes), &hit) : NULL;
+	if (m && hit) return m->f ? say_buf : s_tarena + m->v;
 	const char *t = n->text >= 0 ? xs(n->text) : "";
-	if (s_say_node(n) && !strcmp(t, say_buf)) return say_buf;       /* the line being said: it types out */
+	if (s_say_node(n) && !strcmp(t, say_buf)) t = say_buf;       /* the line being said: it types out */
+	if (m) {
+		if (s_tgen != s_mc_gen) { s_tgen = s_mc_gen; s_tused = 0; }
+		if (!s_tarena) s_tarena = malloc(S_TA_SIZE);
+		int l = (int)strlen(t) + 1;
+		if (t == say_buf) { m->v = 0; m->f = 1; }
+		else if (s_tarena && s_tused + l <= S_TA_SIZE) { memcpy(s_tarena + s_tused, t, l); m->v = s_tused; m->f = 0; s_tused += l; }
+		else m->gen = 0;
+	}
 	return t;
 }
 /* a text that must stay on one line in its width (a game's truncating text displayable): cut, "..." added */
@@ -419,6 +502,16 @@ static const char *s_trunc(const char *t, int fi, float maxw) {
 	if (text_w(&fonts[fi], t, t + strlen(t)) <= maxw) return t;
 	k ^= 1; int l = (int)strlen(t); if (l > 250) l = 250;
 	float ew = text_w(&fonts[fi], "...", NULL);
+	if (!strchr(t, MK)) {        /* plain text: one walk, the longest prefix (whole characters) that fits with the "..." */
+		const char *q = t; int w = 0, best = 0;
+		while (q < t + l) {
+			const char *c0 = q; int ga = glyph_adv(&fonts[fi], glyph(&fonts[fi], utf8(&q)), NULL);
+			if (q > t + l) break;                                     /* (a character cut by the 250 byte limit) */
+			w += ga; if (w + ew > maxw) { (void)c0; break; }
+			best = (int)(q - t);
+		}
+		l = best;
+	} else
 	while (l > 0 && text_w(&fonts[fi], t, t + l) + ew > maxw) { l--; while (l > 0 && (t[l] & 0xC0) == 0x80) l--; }
 	memcpy(b[k], t, l); strcpy(b[k] + l, "..."); return b[k];
 }
@@ -462,14 +555,15 @@ static void s_wrap_box(int ni, int lay, float x, float y, float aw, float ah, fl
 }
 static void s_for(int ni, int lay, float x, float y, float aw, float ah, float *ow, float *oh) {
 	SNode *n = &snodes[ni]; float w = 0, h = 0, sp = n->spacing == S_NONE ? 0 : sv(n->spacing, 0, 0);
-	int lf, lst = eval_v(n->text, &lf), var = n->cols;
+	int lf, lst, var = n->cols;
+	{ int hit; SVMemo *m = s_vm_get(2, ni, &hit); if (hit) { lst = m->v; lf = m->f; } else { lst = eval_v(n->text, &lf); if (m) { m->v = lst; m->f = lf; } } }
 	if (lf != 2 || var < 0 || var >= nvar || s_nfor >= 8) { if (ow) { *ow = 0; *oh = 0; } return; }
 	s_for_list[s_nfor++] = lst;
 	int ov = vars[var], of = var_str[var], okey = s_key, onl = s_nl;
 	float wx = 0, wy = 0, wrow = 0;
 	for (int i = 0; i < H(lst)->cnt && i < 64; i++) {
 		vars[var] = H(lst)->v[i]; var_str[var] = H(lst)->f[i];
-		s_key = ++s_key_next;
+		s_key = (int)(((unsigned)okey * 0x9E3779B1u + (unsigned)ni * 0x85EBCA77u + (unsigned)i * 0xC2B2AE3Du) | 1u);   /* the repetition's identity: its loop path (stable across passes, whatever was measured) */
 		if (onl < 2) { s_lv[onl] = var; s_lval[onl] = vars[var]; s_lf[onl] = var_str[var]; }
 		s_nl = onl + 1;
 		if (s_hasset[ni]) s_run_sets_kids(n);
@@ -533,8 +627,46 @@ static int s_font(const SNode *n) {
 	if (n->font >= 2 && n->font - 2 < nsfmap) { int f = sfmap[n->font - 2]; if (f >= 0 && f < MAXFONT && fonts[f].n) return fsz(f); }
 	return n->font ? FN : FU;
 }
+/* s_measure is memoized per screen pass: a node's size depends only on the node, its loop repetition (s_key), the
+ * room offered and s_raw while one pass runs (values change only between passes). Without it every box measured its
+ * whole subtree again at each level of nesting (a chat row's text was wrapped dozens of times per frame). Not used
+ * inside a box_wrap flow (measuring a `for` there advances the flow) nor for E_MEASURE's synthetic screens. */
+#define S_MC_N 4096
+typedef struct { unsigned gen; int ni, key; float aw, ah, w, h; short raw, dep; } SMemo;
+static SMemo *s_mc;
+/* s_mdep: the size being measured depends on the offered height (set by s_measure_calc, or by any child's). Most rows
+ * (texts, boxes of texts, pictures) don't: their memo entry then serves any offered height (a vbox measures a child
+ * in its own height, then lays it out in the child's height). */
+static int s_mdep;
+static int s_plain(int v) { return v == S_NONE || (v < S_DYN && v <= S_FRAC / 2); }
+static void s_measure_calc(int ni, float aw, float ah, float *ow, float *oh);
 static void s_measure(int ni, float aw, float ah, float *ow, float *oh) {
+	fc.meas++;
+	int outer = s_mdep;
+	if (!s_mc_on || s_mc_off || s_flow.on || !s_mc || (debug_flags & 0x10000)) { s_mdep = 0; s_measure_calc(ni, aw, ah, ow, oh); s_mdep |= outer; return; }
+	union { float f; unsigned u; } A = { aw };
+	unsigned hsh = ((unsigned)ni * 0x9E3779B1u ^ (unsigned)s_key * 0x85EBCA77u ^ A.u * 0xC2B2AE3Du ^ (unsigned)s_raw) * 0x165667B1u;
+	unsigned h0 = hsh >> 20, slot = h0 + 15;
+	for (int p = 0; p < 16; p++) {
+		SMemo *m = &s_mc[(h0 + p) & (S_MC_N - 1)];
+		if (m->gen != s_mc_gen) { slot = h0 + p; break; }
+		if (m->ni == ni && m->key == s_key && m->aw == aw && (!m->dep || m->ah == ah) && m->raw == s_raw) { *ow = m->w; *oh = m->h; s_mdep = outer | m->dep; return; }
+	}
+	int key = s_key, raw = s_raw;
+	s_mdep = 0;
+	s_measure_calc(ni, aw, ah, ow, oh);
+	SMemo *m = &s_mc[slot & (S_MC_N - 1)];
+	m->gen = s_mc_gen; m->ni = ni; m->key = key; m->aw = aw; m->ah = ah; m->raw = (short)raw; m->dep = (short)(s_mdep != 0); m->w = *ow; m->h = *oh;
+	s_mdep |= outer;
+}
+static void s_measure_calc(int ni, float aw, float ah, float *ow, float *oh) {
 	SNode *n = &snodes[ni];
+	fc.mcalc++;
+	{	/* own use of the offered height (children add theirs through s_measure) */
+		int t = n->type, safe = t == T_TEXT || t == T_TEXTBUTTON || t == T_INPUT || t == T_VBOX || t == T_HBOX || t == T_GRID || t == T_FRAME || t == T_BUTTON
+		                      || t == T_IMAGE || t == T_IMAGEBUTTON || t == T_IMAGEMAP || t == T_HOTSPOT || t == T_FOR;
+		if (!safe || !s_plain(n->h) || !s_plain(n->ymax) || !s_plain(n->ymin) || n->yfill || (sxs && sxs[ni].atl >= 0)) s_mdep = 1;
+	}
 	float w = 0, h = 0, sp = n->spacing == S_NONE ? 0 : sv(n->spacing, 0, 0);
 	float maxw = n->xmax != S_NONE ? sv(n->xmax, aw, aw) : aw, paw = aw, pah = ah;
 	if (n->type == T_FRAME || n->type == T_BUTTON || n->type == T_VBOX || n->type == T_HBOX || n->type == T_GRID || n->type == T_FIXED) {
@@ -549,8 +681,8 @@ static void s_measure(int ni, float aw, float ah, float *ow, float *oh) {
 		if (n->type == T_INPUT && !*t) t = "_";
 		if (maxw > SCR_W - 8) maxw = SCR_W - 8;
 		if (s_x(n)->trunc) t = s_trunc(t, fi, maxw - 2 * px - s_x(n)->pdr);
-		int nl = wrap(fi, t, (int)(maxw - 2 * px - s_x(n)->pdr) > 8 ? (int)(maxw - 2 * px - s_x(n)->pdr) : 8, a, b);
-		for (int i = 0; i < nl; i++) { int lw = text_w(&fonts[fi], a[i], b[i]); if (lw > w) w = lw; }
+		int lws[MAXLINES], nl = text_lay(fi, t, (int)(maxw - 2 * px - s_x(n)->pdr) > 8 ? (int)(maxw - 2 * px - s_x(n)->pdr) : 8, a, b, lws);
+		for (int i = 0; i < nl; i++) { int lw = lws[i]; if (lw > w) w = lw; }
 		h = (nl ? nl : 1) * lh + (nl > 1 ? (nl - 1) * s_x(n)->lsp : 0); w += 2 * px + s_x(n)->pdr; h += 2 * py + s_x(n)->pdb;   /* line_spacing: between lines only */
 		if (n->type == T_TEXTBUTTON && n->bg >= 0 && s_file_ok(n->bg) && files[n->bg].kind == 0) { if (files[n->bg].ow > w) w = files[n->bg].ow; if (files[n->bg].oh > h) h = files[n->bg].oh; }
 		break; }
@@ -559,7 +691,7 @@ static void s_measure(int ni, float aw, float ah, float *ow, float *oh) {
 		if (s_file_ok(f) && files[f].kind == 7) f = ent_file(f);          /* run-time switch: the picture it shows now */
 		if (s_file_ok(f) && (files[f].kind == 0 || files[f].kind == 9 || files[f].kind == 10)) { w = files[f].ow; h = files[f].oh; }
 		else if (s_file_ok(f) && files[f].kind == 8) { char tb[160]; dyn_text(&files[f], tb, sizeof tb, &w, &h); }
-		else if (s_file_ok(f)) { w = aw; h = ah; }
+		else if (s_file_ok(f)) { w = aw; h = ah; s_mdep = 1; }
 		break; }
 	case T_HOTSPOT: w = n->hw; h = n->hh; break;
 	case T_BAR: {          /* Ren'Py: a bar takes the room it is offered, up to its maximum */
@@ -589,7 +721,7 @@ static void s_measure(int ni, float aw, float ah, float *ow, float *oh) {
 		/* Ren'Py: a frame / button whose block makes other than exactly one child wraps them in a Fixed, and a Fixed
 		 * takes all the room it is offered */
 		int nk = 0; for (int k = 0; k < n->nkids && nk < 2; k++) if (s_cond(&snodes[n->kid0 + k])) nk++;
-		if (nk != 1) { w = aw; h = ah; }
+		if (nk != 1) { w = aw; h = ah; s_mdep = 1; }
 		else {          /* one child: the window is the child's size (its position only places it inside) */
 			const SExt *pe = s_x(n);
 			for (int k = 0; k < n->nkids; k++) if (s_cond(&snodes[n->kid0 + k])) { s_measure(n->kid0 + k, aw - 2 * px - pe->pdr, ah - 2 * py - pe->pdb, &w, &h); break; }
@@ -646,6 +778,10 @@ static void s_lay_kids_fixed(const SNode *n, float x, float y, float w, float h)
 static float s_lay_h;            /* height of the node being drawn (text yalign) */
 static float s_rot_req;          /* rotation (degrees) the next s_lay_node applies to itself */
 static float s_text_wrapw;      /* a plain text's wrap width: the width its layout offered (as s_measure), 0 = its box */
+/* a text taller than the fixed-height box it sits in (our fonts are relatively bigger than the game's, so it wraps
+ * into more lines than the game's did): only the lines that fit are drawn, the last one cut with "..." (it ran over
+ * the rows below) */
+static int s_text_fit;
 static void s_text_draw(const SNode *n, float x, float y, float w, float px, float py, unsigned col) {
 	const char *a[MAXLINES], *b[MAXLINES]; const char *t = s_text(n); int fi = s_font(n);
 	float maxw = (n->xmax != S_NONE ? sv(n->xmax, w, w) : w) - 2 * px;
@@ -654,10 +790,19 @@ static void s_text_draw(const SNode *n, float x, float y, float w, float px, flo
 	if (maxw > SCR_W - 8) maxw = SCR_W - 8;                  /* never wider than the screen: wrapped narrower */
 	if (s_x(n)->trunc) t = s_trunc(t, fi, w - 2 * px - s_x(n)->pdr);
 	{ const Glyph *sg = glyph(&fonts[fi], ' '); wrap_slack = s_text_wrapw > 0 ? 0 : glyph_adv(&fonts[fi], sg, NULL); }   /* (a box re-wrapped at its own width: greedy) */
-	int nl = wrap(fi, t, maxw > 8 ? (int)maxw : 8, a, b); wrap_slack = 0;
-	const SExt *e = s_x(n); int lh = fonts[fi].lineh + e->lead;
+	int lws[MAXLINES], nl = text_lay(fi, t, maxw > 8 ? (int)maxw : 8, a, b, lws); wrap_slack = 0;
+	const SExt *e = s_x(n); int lh = fonts[fi].lineh + e->lead, cut = -1;
+	if (s_text_fit && nl > 1 && !(t == say_buf && s_say_node(n))) {
+		int maxl = (int)((s_lay_h - 2 * py + e->lsp) / (lh + e->lsp)); if (maxl < 1) maxl = 1;
+		if (nl > maxl) {
+			nl = maxl; cut = nl - 1;
+			a[cut] = s_trunc(a[cut], fi, maxw); b[cut] = a[cut] + strlen(a[cut]); lws[cut] = text_w(&fonts[fi], a[cut], b[cut]);
+			fc_cut++;
+		}
+	}
+	s_text_fit = 0;
 	float bw = 0, bh = nl * lh + (nl > 1 ? (nl - 1) * e->lsp : 0);
-	for (int i = 0; i < nl; i++) { float lw = text_w(&fonts[fi], a[i], b[i]); if (lw > bw) bw = lw; }
+	for (int i = 0; i < nl; i++) { float lw = lws[i]; if (lw > bw) bw = lw; }
 	float tx = x + px, ty = y + py;
 	if (e->txa >= 0) tx += (w - 2 * px - bw) * e->txa / 1000.f;              /* the text's own xalign / yalign in its box */
 	if (e->tya >= 0 && s_lay_h > 0) ty += (s_lay_h - 2 * py - bh) * e->tya / 1000.f;
@@ -676,8 +821,9 @@ static void s_text_draw(const SNode *n, float x, float y, float w, float px, flo
 	if (t == say_buf && s_say_node(n)) { if (e->scps > 0) say_cps_over = e->scps; lim = state == ST_SAY ? say_lim() : say_buf + strlen(say_buf); }   /* the line types out */
 	for (int i = 0; i < nl; i++) {
 		if (lim && a[i] >= lim) break;
-		float lx = tx; if (e->talign > 0) lx += (bw - text_w(&fonts[fi], a[i], b[i])) * e->talign / 1000.f;
+		float lx = tx; if (e->talign > 0) lx += (bw - lws[i]) * e->talign / 1000.f;
 		draw_text(fi, lx, ty + i * (lh + e->lsp) + e->lead, a[i], lim && b[i] > lim ? lim : b[i], col, shd);      /* line_leading: space above every line */
+		(void)cut;
 	}
 	txr_prio = keep;
 }
@@ -704,9 +850,15 @@ static void s_lay(int ni, float ax, float ay, float aw, float ah) {
 static float s_box_aw;           /* a vbox's offered width for the child being laid out (Ren'Py wraps texts in it) */
 static void s_lay_node(int ni, float ax, float ay, float aw, float ah) {
 	SNode *n = &snodes[ni];
+	fc.nodes++;
 	float boxaw = s_box_aw; s_box_aw = 0;
 	if (!s_cond(n)) { if (n->type == T_TIMER) s_timer_t0[ni] = s_now; return; }
 	float w, h; s_measure(ni, aw, ah, &w, &h);
+	int tfit = 0;
+	if ((n->type == T_TEXT || n->type == T_TEXTBUTTON || n->type == T_INPUT) && ah > 0 && h > ah + 1 && !s_flow.on && !(debug_flags & 0x40000)) {
+		int fi = s_font(n);
+		if (ah >= fonts[fi].lineh * 0.8f) { h = ah; tfit = 1; }      /* (laid out in the box's height; s_text_draw cuts) */
+	}
 	float x, y;
 	if (n->type == T_HOTSPOT) { x = s_imx + n->hx; y = s_imy + n->hy; }
 	else {
@@ -728,11 +880,26 @@ static void s_lay_node(int ni, float ax, float ay, float aw, float ah) {
 		g_rot += s_rot_req * 3.14159265f / 180; g_rcx = cx; g_rcy = cy; s_rot_req = 0;
 		x = cx - uw / 2; y = cy - uh / 2; w = uw; h = uh;
 	}
+	/* draw pass inside a viewport: a node wholly outside the visible band draws nothing (clipped anyway); skipped with
+	 * its subtree (the layout pass still visits every row: focus, timers) */
+	if (s_draw_on && s_vp_cur >= 0 && g_rot == 0 && !(debug_flags & 0x20000) && n->type != T_TIMER && n->type != T_KEY && !(sxs && sxs[ni].vp)
+	    && (y + h < s_vp_y - 16 || y > s_vp_y + s_vp_h + 16)) { fc.culled++; return; }
 	int foc = s_focusable(n), sens = foc || n->sensitive >= 0 ? s_sensitive(n) : 1;   /* disabled buttons drawn dim */
 	if (!s_draw_on) {
 		if (foc && sens && nsfoc < MAXFOC) {
-			SFoc *f = &sfoc[nsfoc++]; f->node = ni; f->imap = s_imap; f->scr = s_pass_scr; f->x = x; f->y = y; f->w = w; f->h = h;
-			f->vp = s_vp_cur; f->vy = s_vp_y; f->vh = s_vp_h;
+			/* the same button at the same place in an earlier screen (a called screen that `use`s the shown one): the
+			 * copy on top replaces it (its focus box is the one seen; the one below is covered) */
+			SFoc *f = NULL;
+			for (int j = 0; j < s_pass_first && j < nsfoc; j++) {
+				SFoc *o = &sfoc[j];
+				if (o->scr != s_pass_scr && fabsf(o->x - x) < 1 && fabsf(o->y - y) < 1 && fabsf(o->w - w) < 1 && fabsf(o->h - h) < 1 && snodes[o->node].type == n->type) {
+					if (o->node == scr_focus && o->key == scr_focus_key) { scr_focus = ni; scr_focus_key = s_key; }
+					f = o; break;
+				}
+			}
+			if (!f) f = &sfoc[nsfoc++];
+			f->node = ni; f->imap = s_imap; f->scr = s_pass_scr; f->x = x; f->y = y; f->w = w; f->h = h;
+			f->vp = s_vp_cur; f->vy = s_vp_y; f->vh = s_vp_h; f->grp = s_vp_top >= 0 ? (s_vcanon ? s_vcanon[s_vp_top] : s_vp_top) : -1;
 			f->key = s_key; f->nl = s_nl < 2 ? s_nl : 2; for (int q = 0; q < f->nl; q++) { f->lv[q] = s_lv[q]; f->lval[q] = s_lval[q]; f->lf[q] = s_lf[q]; }
 		}
 		if (n->type == T_TIMER && n->timer >= 0 && s_timer_t0[ni] != 0xFFFFFFFFu) s_timer_pending = 1;
@@ -742,7 +909,7 @@ static void s_lay_node(int ni, float ax, float ay, float aw, float ah) {
 			if (s_now - s_timer_t0[ni] >= (unsigned)(ms > 0 ? ms : 0)) { s_fire = n->action; s_fire_ms = ms; s_timer_t0[ni] = n->repeat ? s_now : 0xFFFFFFFFu; }
 		}
 	}
-	int focused = foc && ni == scr_focus && s_key == scr_focus_key && s_draw_on;
+	int focused = foc && ni == scr_focus && s_key == scr_focus_key && s_draw_on && state != ST_INPUT;     /* (no focus box round the field being typed in)  */
 	int sel = (foc || n->selected >= 0) && s_draw_on ? s_selected(n) : 0;
 	switch (n->type) {
 	case T_IMAGE:
@@ -803,12 +970,12 @@ static void s_lay_node(int ni, float ax, float ay, float aw, float ah) {
 					else if (l == 6) tc = 0xFF000000u | (x >> 16 & 255) | (x >> 8 & 255) << 8 | (x & 255) << 16;
 					else if (l == 8) tc = (x >> 24 & 255) | (x >> 16 & 255) << 8 | (x >> 8 & 255) << 16 | (unsigned)(x & 255) << 24; }
 			}
-			s_text_draw(n, x, y, w - s_x(n)->pdr, s_pad(n->padx, 0), s_pad(n->pady, 0), tc);
+			s_text_fit = tfit; s_text_draw(n, x, y, w - s_x(n)->pdr, s_pad(n->padx, 0), s_pad(n->pady, 0), tc);
 			s_text_wrapw = 0;
 		}
 		break;
 	case T_INPUT:
-		if (s_draw_on) { fill_rect(x, y + h - 1, w > 12 ? w : 12, 1, 0x80FFFFFF); s_text_draw(n, x, y, w, 0, 0, n->color ? (unsigned)n->color : 0xFFFFFFFF); }
+		if (s_draw_on) { fill_rect(x, y + h - 1, w > 12 ? w : 12, 1, 0x80FFFFFF); s_lay_h = h; s_text_fit = tfit; s_text_draw(n, x, y, w, 0, 0, n->color ? (unsigned)n->color : 0xFFFFFFFF); }
 		else if (n->text >= 0 && s_in_open < 0) {      /* the keyboard goes to the focused InputValue (Enable / Toggle) or a default-focus field once per show */
 			int f, obj = eval_v(n->text, &f);
 			if (f == VT_OBJ && in_focus_f == VT_OBJ && obj == in_focus) { s_in_open = ni; s_in_open_obj = obj; }
@@ -834,7 +1001,7 @@ static void s_lay_node(int ni, float ax, float ay, float aw, float ah) {
 				if (!sens) col = n->icolor ? (unsigned)n->icolor : 0x80A0A0A0;
 				else if (sel && n->scolor) col = n->scolor;          /* selected_color covers selected_hover too (Ren'Py) */
 				else if (focused) col = n->hcolor ? (unsigned)n->hcolor : 0xFFFFFFFF;
-				s_lay_h = h - s_x(n)->pdb; s_text_draw(n, x, y, w - s_x(n)->pdr, s_pad(n->padx, 4), s_pad(n->pady, 1), col | 0xFF000000);
+				s_lay_h = h - s_x(n)->pdb; s_text_fit = tfit; s_text_draw(n, x, y, w - s_x(n)->pdr, s_pad(n->padx, 4), s_pad(n->pady, 1), col | 0xFF000000);
 			}
 		} else {
 			float px = s_pad(n->padx, n->type == T_FRAME ? 6 : 2), py = s_pad(n->pady, n->type == T_FRAME ? 6 : 2);
@@ -854,13 +1021,14 @@ static void s_lay_node(int ni, float ax, float ay, float aw, float ah) {
 			if (adj) s_vp_adjust(ni, adj, h, mx);
 			s_vp_range[ni] = mx; s_vp_page[ni] = h; s_vp_seen[ni] = s_pass_no;
 			s_vp_box[ni * 4] = x; s_vp_box[ni * 4 + 1] = y; s_vp_box[ni * 4 + 2] = w; s_vp_box[ni * 4 + 3] = h;
-			if (s_vscroll[ni] > mx) s_vscroll[ni] = mx; if (s_vscroll[ni] < 0) s_vscroll[ni] = 0;
-			int ov = s_vp_cur; float oy = s_vp_y, oh = s_vp_h; s_vp_cur = ni; s_vp_y = y; s_vp_h = h;
+			if (SV(ni) > mx) SV(ni) = mx; if (SV(ni) < 0) SV(ni) = 0;
+			int ov = s_vp_cur, otop = s_vp_top; float oy = s_vp_y, oh = s_vp_h; s_vp_cur = ni; s_vp_y = y; s_vp_h = h;
+			if (s_vp_top < 0) s_vp_top = ni;
 			int osc[4]; memcpy(osc, s_scis, sizeof osc);
 			if (s_draw_on) s_scissor(x, y, w, h);      /* (x, y, width, height): this SDK's libpspgu */
-			s_lay_kids_fixed(n, x, y - s_vscroll[ni], w, h > ch ? h : ch);
+			s_lay_kids_fixed(n, x, y - SV(ni), w, h > ch ? h : ch);
 			if (s_draw_on) { memcpy(s_scis, osc, sizeof osc); if (s_scis[2]) sceGuScissor(s_scis[0], s_scis[1], s_scis[2], s_scis[3]); else sceGuScissor(0, 0, SCR_W, SCR_H); }
-			s_vp_cur = ov; s_vp_y = oy; s_vp_h = oh;
+			s_vp_cur = ov; s_vp_y = oy; s_vp_h = oh; s_vp_top = otop;
 		} else s_lay_kids_fixed(n, x, y, w, h);
 		break;
 	case T_FOR: s_for(ni, 1, x, y, w, h, NULL, NULL); break;
@@ -891,7 +1059,7 @@ static void s_lay_node(int ni, float ax, float ay, float aw, float ah) {
 		float v, r, page;
 		if (bx->bvp >= 0) {              /* X/YScrollValue: the viewport's scroll position */
 			int vp = s_vp_find(bx->bvp, 1); if (vp < 0) break;
-			v = s_vscroll[vp]; r = s_vp_range[vp]; page = s_vp_page[vp];
+			v = SV(vp); r = s_vp_range[vp]; page = s_vp_page[vp];
 		} else {
 			v = (float)eval(n->bval); r = n->brange >= 0 ? (float)eval(n->brange) : 1; page = r / 10;   /* Ren'Py: page defaults to range / 10 */
 			if (n->bdelay >= 0) {
@@ -967,11 +1135,11 @@ static void s_vp_adjust(int ni, int adj, float h, float mx) {
 	}
 	float v = s_adj_get(adj, &s_sid_value, "value");
 	if (!(v < mx)) v = mx; if (!(v > 0)) v = 0;          /* (inf / nan clamp too) */
-	s_vscroll[ni] = v;
+	SV(ni) = v;
 }
 static void s_vp_follow(int vp, float d) {      /* focus-follow / Scroll(): the bound adjustment gets the (finite) value */
-	s_vscroll[vp] += d;
-	if (sxs && sxs[vp].vadj >= 0) { int f, adj = eval_v(sxs[vp].vadj, &f); if (f == VT_OBJ && h_ok(adj, VT_OBJ)) s_adj_set(adj, &s_sid_value, "value", s_vscroll[vp] < 0 ? 0 : s_vscroll[vp]); }
+	SV(vp) += d;
+	if (sxs && sxs[vp].vadj >= 0) { int f, adj = eval_v(sxs[vp].vadj, &f); if (f == VT_OBJ && h_ok(adj, VT_OBJ)) s_adj_set(adj, &s_sid_value, "value", SV(vp) < 0 ? 0 : SV(vp)); }
 }
 static void s_measure_screen(int sid, float aw, float ah, float *w, float *h) {    /* E_MEASURE: a synthetic screen's content */
 	*w = *h = 0;
@@ -979,19 +1147,26 @@ static void s_measure_screen(int sid, float aw, float ah, float *w, float *h) { 
 	const SNode *r = &snodes[sdefs[sid].root];
 	if (r->nkids < 1) return;
 	int od = s_draw_on; s_draw_on = 0;
+	s_mc_off++;
 	s_run_sets(sdefs[sid].root);
 	s_measure(r->kid0, aw, ah, w, h);
+	s_mc_off--;
 	s_draw_on = od;
 }
 /* the analog stick scrolls (Ren'Py's mouse wheel): the viewport holding the focused button, else the tallest one
    laid out this frame; about a page per second at full tilt, a finite value (reaching the bottom = range, so the
    game's `value < range` test says "not scrolled up" again, as in Ren'Py) */
 static int s_foc_index(void);
+static void s_set_focus(int i);
 static void s_stick_scroll(void) {
 	static unsigned t_last; unsigned t = now_ms(), dt = t_last && t - t_last < 100 ? t - t_last : 16; t_last = t;
 	int d = pad_ly - 128; if (d > -48 && d < 48) return;
 	int vp = -1, fi = s_foc_index();
-	if (fi >= 0 && sfoc[fi].vp >= 0) vp = sfoc[fi].vp;
+	if (fi >= 0 && sfoc[fi].vp >= 0) {        /* the focused button's viewport (its outermost scrollable one) */
+		vp = sfoc[fi].vp;
+		if (s_vp_range[vp] <= 0 && sfoc[fi].grp >= 0 && s_vp_range[sfoc[fi].grp] > 0) vp = sfoc[fi].grp;
+		if (s_vp_range[vp] <= 0) vp = -1;
+	}
 	if (vp < 0) {          /* (the one under the screen's centre first, as the mouse wheel would) */
 		float best = 0, cx = gx + gw / 2.f, cy = gy + gh / 2.f;
 		for (int i = 0; i < nsnode; i++) if (sxs && sxs[i].vp && s_vp_seen[i] == s_pass_no && s_vp_range[i] > 0) {
@@ -1000,19 +1175,43 @@ static void s_stick_scroll(void) {
 		}
 	}
 	if (vp < 0) return;
-	float v = s_vscroll[vp] + (float)d / 127.f * s_vp_page[vp] * (float)dt / 1000.f;
+	float v = SV(vp) + (float)d / 127.f * s_vp_page[vp] * (float)dt / 1000.f;
 	if (v < 0) v = 0; if (v > s_vp_range[vp]) v = s_vp_range[vp];
-	s_vp_follow(vp, v - s_vscroll[vp]);
+	s_vp_follow(vp, v - SV(vp));
+	s_follow = 0;                         /* the stick moves freely: the focus follows it, not the other way round */
+	s_stick_vp = s_vcanon ? s_vcanon[vp] : vp;
 }
 static void scr_pass(int draw) {
+	unsigned p0 = now_us(), e0 = fc.emit;
+	if (!s_mc) s_mc = calloc(S_MC_N, sizeof *s_mc);
+	s_mc_gen++; if (!s_mc_gen) { if (s_mc) memset(s_mc, 0, S_MC_N * sizeof *s_mc); if (s_vm) memset(s_vm, 0, S_VM_N * sizeof *s_vm); s_mc_gen = 1; }
+	int mc_was = s_mc_on; s_mc_on = 1;
 	s_draw_on = draw; s_now = now_ms(); s_key = s_key_next = s_nl = 0; s_pass_no++;
 	if (!draw) { nsfoc = 0; s_fire = -1; scr_keys_block = 0; s_timer_pending = 0; }
 	for (int i = 0; i < nsshown; i++) {
 		SDef *d = &sdefs[sshown[i].scr];
 		if (!draw && (d->flags & SF_MODAL)) nsfoc = 0;
+		s_pass_first = nsfoc; s_vp_top = -1;
 		s_t0 = sshown[i].t0; s_imap = -1; s_pass_scr = sshown[i].scr; s_cur_serial = sshown[i].serial;
 		if (!draw) s_run_sets(d->root);
 		s_lay(d->root, gx, gy, gw, gh);
+	}
+	if (!draw && s_stick_vp >= 0) {      /* the stick scrolled the focused button's viewport: focus the nearest button in view */
+		int cur = s_foc_index();
+		if (cur >= 0 && sfoc[cur].vp >= 0 && (s_vcanon ? s_vcanon[sfoc[cur].vp] : sfoc[cur].vp) == s_stick_vp) {
+			SFoc *c = &sfoc[cur]; float cy = c->y + c->h / 2;
+			if (cy < c->vy || cy > c->vy + c->vh) {
+				int bi = -1; float best = 1e9f;
+				for (int i = 0; i < nsfoc; i++) {
+					SFoc *f = &sfoc[i]; float fy = f->y + f->h / 2;
+					if (f->vp < 0 || (s_vcanon ? s_vcanon[f->vp] : f->vp) != s_stick_vp || fy < f->vy || fy > f->vy + f->vh) continue;
+					float dd = fabsf(fy - cy) + 0.3f * fabsf(f->x - c->x);
+					if (dd < best) { best = dd; bi = i; }
+				}
+				if (bi >= 0) s_set_focus(bi);
+			}
+		}
+		s_stick_vp = -1;
 	}
 	if (!draw) {           /* the focused button inside a viewport: scroll it into view (next frame) */
 		for (int i = 0; i < nsfoc; i++) {
@@ -1022,6 +1221,8 @@ static void scr_pass(int draw) {
 			else if (f->y + f->h > f->vy + f->vh) s_vp_follow(f->vp, f->y + f->h - (f->vy + f->vh) + 8);
 		}
 	}
+	s_mc_on = mc_was; s_mc_gen++;
+	if (draw) { fc.scr1 += now_us() - p0; } else { fc.scr0 += now_us() - p0; fc.emit = e0; }
 }
 /* Ren'Py: when an interaction starts the screens update first, then the new screens' `on "show"` actions run (and
    the screens update again). Done before the frame is drawn, so a viewport replaced by it copies the range of the
@@ -1083,6 +1284,7 @@ static void s_goto(int target) {
 static SRun s_run[24]; static int s_nrun;
 static void scr_gc_roots(void (*mark)(int, int)) {     /* pyobj.c: values of the actions being run */
 	for (int i = 0; i < s_nfor; i++) mark(s_for_list[i], 2);
+	if (s_vm) for (int i = 0; i < S_VM_N; i++) if (s_vm[i].gen == s_mc_gen && s_vm[i].kind == 2) mark(s_vm[i].v, s_vm[i].f);   /* memoized `for` lists of this pass */
 	for (int i = 0; i < nsfoc; i++) for (int q = 0; q < sfoc[i].nl; q++) mark(sfoc[i].lval[q], sfoc[i].lf[q]);
 	for (int i = 0; i < s_nrun && i < 24; i++) { mark(s_run[i].val, s_run[i].isstr); for (int k = 0; k < s_run[i].np; k++) mark(s_run[i].pv[k * 3 + 1], s_run[i].pv[k * 3 + 2]); }
 }
@@ -1167,8 +1369,8 @@ static void scr_run_actions(int off) {
 		case A_SCROLL: {               /* Scroll(id, "vertical increase/decrease", amount): a step = page / 10 (Ren'Py) */
 			int vp = s_vp_find(a->val, a->isstr);
 			if (vp >= 0 && (a->b == 1 || a->b == -1)) {
-				float d = a->c ? s_vp_page[vp] : s_vp_page[vp] / 10; s_vscroll[vp] += a->b * d;
-				if (s_vscroll[vp] < 0) s_vscroll[vp] = 0; if (s_vscroll[vp] > s_vp_range[vp]) s_vscroll[vp] = s_vp_range[vp];
+				float d = a->c ? s_vp_page[vp] : s_vp_page[vp] / 10; SV(vp) += a->b * d;
+				if (SV(vp) < 0) SV(vp) = 0; if (SV(vp) > s_vp_range[vp]) SV(vp) = s_vp_range[vp];
 				s_vp_follow(vp, 0);
 			}
 			break; }
@@ -1209,19 +1411,69 @@ static int s_foc_index(void);
 static int s_focus_rect(float *y, float *h) { int i = s_foc_index(); if (i < 0) return 0; *y = sfoc[i].y; *h = sfoc[i].h; return 1; }
 static int s_foc_index(void) { for (int i = 0; i < nsfoc; i++) if (sfoc[i].node == scr_focus && sfoc[i].key == scr_focus_key) return i; return -1; }
 static void s_set_focus(int i) { scr_focus = sfoc[i].node; scr_focus_key = sfoc[i].key; }
+/* focus groups: screens with buttons in two or more separate viewports (a chat: channels | messages | members) get
+ * one group per outermost viewport, plus one for the buttons outside any (top bar, quick menu, choices). L / R step
+ * through the groups (viewport groups left to right by their centre, then the outside one); the d-pad stays inside
+ * the focused group. Fewer than two viewport groups: no groups (L / R as before). */
+#define S_NGRP 8
+static int s_grp_id[S_NGRP], s_grp_n; static float s_grp_cx[S_NGRP];
+static int s_grp_mem[S_NGRP], s_grp_memn[S_NGRP], s_grp_memk[S_NGRP], s_grp_nmem;     /* last focus per group */
+static int s_groups(void) {
+	float mn[S_NGRP], mx[S_NGRP]; int nvpg = 0; s_grp_n = 0;
+	for (int i = 0; i < nsfoc; i++) {
+		int g = sfoc[i].grp, k = 0;
+		while (k < s_grp_n && s_grp_id[k] != g) k++;
+		if (k == s_grp_n) { if (s_grp_n >= S_NGRP) continue; s_grp_id[k] = g; mn[k] = 1e9f; mx[k] = -1e9f; s_grp_n++; if (g >= 0) nvpg++; }
+		if (sfoc[i].x < mn[k]) mn[k] = sfoc[i].x; if (sfoc[i].x + sfoc[i].w > mx[k]) mx[k] = sfoc[i].x + sfoc[i].w;
+	}
+	if (nvpg < 2) { s_grp_n = 0; return 0; }
+	for (int k = 0; k < s_grp_n; k++) s_grp_cx[k] = s_grp_id[k] < 0 ? 1e9f : (mn[k] + mx[k]) / 2;    /* (the outside group last) */
+	for (int a = 1; a < s_grp_n; a++) for (int b = a; b > 0 && s_grp_cx[b] < s_grp_cx[b - 1]; b--) {
+		float t = s_grp_cx[b]; s_grp_cx[b] = s_grp_cx[b - 1]; s_grp_cx[b - 1] = t; int u = s_grp_id[b]; s_grp_id[b] = s_grp_id[b - 1]; s_grp_id[b - 1] = u;
+	}
+	return s_grp_n;
+}
+static int s_group_step(int dir) {
+	if (s_groups() < 2) return 0;
+	int cur = s_foc_index(), cg = cur >= 0 ? sfoc[cur].grp : -2, k = 0;
+	while (k < s_grp_n && s_grp_id[k] != cg) k++;
+	if (cur >= 0) {        /* remember where the focus was in the group it leaves */
+		int m = 0; while (m < s_grp_nmem && s_grp_mem[m] != cg) m++;
+		if (m == s_grp_nmem && s_grp_nmem < S_NGRP) s_grp_nmem++;
+		if (m < S_NGRP) { s_grp_mem[m] = cg; s_grp_memn[m] = sfoc[cur].node; s_grp_memk[m] = sfoc[cur].key; }
+	}
+	int tg = s_grp_id[k == s_grp_n ? (dir > 0 ? 0 : s_grp_n - 1) : (k + dir + s_grp_n) % s_grp_n];
+	for (int m = 0; m < s_grp_nmem; m++) if (s_grp_mem[m] == tg)
+		for (int i = 0; i < nsfoc; i++) if (sfoc[i].grp == tg && sfoc[i].node == s_grp_memn[m] && sfoc[i].key == s_grp_memk[m]) {
+			float fy = sfoc[i].y + sfoc[i].h / 2;
+			if (sfoc[i].vp < 0 || (fy >= sfoc[i].vy && fy <= sfoc[i].vy + sfoc[i].vh)) { s_set_focus(i); s_follow = 1; return 1; }
+		}
+	float cy = cur >= 0 ? sfoc[cur].y + sfoc[cur].h / 2 : 0, best = 1e9f; int bi = -1;
+	for (int i = 0; i < nsfoc; i++) {        /* else the button in view nearest the old focus' height */
+		if (sfoc[i].grp != tg) continue;
+		float fy = sfoc[i].y + sfoc[i].h / 2, d = fabsf(fy - cy);
+		if (sfoc[i].vp >= 0 && (fy < sfoc[i].vy || fy > sfoc[i].vy + sfoc[i].vh)) d += 1e6f;
+		if (d < best) { best = d; bi = i; }
+	}
+	if (bi >= 0) { s_set_focus(bi); s_follow = 1; }
+	return 1;
+}
 static void s_move(int dx, int dy) {
 	int cur = s_foc_index();
 	if (cur < 0) { if (nsfoc) s_set_focus(0); return; }
+	int grouped = s_groups() >= 2;
+	for (int pass = grouped ? 0 : 1; pass < (grouped ? 1 : 2); pass++) {       /* grouped: only inside the focused group (L / R change groups) */
 	float cx = sfoc[cur].x + sfoc[cur].w / 2, cy = sfoc[cur].y + sfoc[cur].h / 2, best = 1e9f; int bi = -1;
 	for (int i = 0; i < nsfoc; i++) {
-		if (i == cur) continue;
+		if (i == cur || (!pass && sfoc[i].grp != sfoc[cur].grp)) continue;
 		float ox = sfoc[i].x + sfoc[i].w / 2 - cx, oy = sfoc[i].y + sfoc[i].h / 2 - cy;
 		float along = dx ? ox * dx : oy * dy, across = dx ? oy : ox;
 		if (along <= 1) continue;
 		float d = along + 2.5f * (across < 0 ? -across : across);
 		if (d < best) { best = d; bi = i; }
 	}
-	if (bi >= 0) { s_set_focus(bi); s_follow = 1; }
+	if (bi >= 0) { s_set_focus(bi); s_follow = 1; return; }
+	}
 }
 
 /* per frame, before the state machine: timers, swallowed keys, focus input for called screens / the game's
@@ -1317,7 +1569,7 @@ static int scr_input(void) {
 		if (pressed(PSP_CTRL_LEFT)) s_move(-1, 0);
 		if (pressed(PSP_CTRL_RIGHT)) s_move(1, 0);
 	}
-	if (nsfoc && (pressed(PSP_CTRL_LTRIGGER) || pressed(PSP_CTRL_RTRIGGER))) {
+	if (nsfoc && (pressed(PSP_CTRL_LTRIGGER) || pressed(PSP_CTRL_RTRIGGER)) && !s_group_step(pressed(PSP_CTRL_RTRIGGER) ? 1 : -1)) {
 		int i = s_foc_index(); i = (i + (pressed(PSP_CTRL_RTRIGGER) ? 1 : nsfoc - 1)) % nsfoc; s_set_focus(i);
 	}
 	unsigned el = now_ms() - state_since;

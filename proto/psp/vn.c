@@ -99,6 +99,39 @@ static PspurpFlip flip;
 static unsigned now_ms(void) { return (unsigned)(sceKernelGetSystemTimeWide() / 1000); }
 static unsigned now_us(void) { return sceKernelGetSystemTimeLow(); }
 
+/* ---- frame cost (lag on hardware): per frame the time of its parts and the work done, summed into windows that
+ * lastrun.log reports as `frames=` lines (periodic, per transition, per shown-screen set). Times in us:
+ * upd = update() (input, script, screen pass 0), scr0 = screen layout passes without drawing (in update),
+ * scene = scene images, scr1 = screen pass that lays out + draws, emit = text / picture draw emission (scene + screens),
+ * sync = waiting for the GE to finish the frame, idle = present + vsync pacing. Work per frame: nodes laid out,
+ * s_measure calls (meas) / computed (mcalc, the rest came from the per-pass cache), word wraps, expression ops,
+ * GE draw calls, texture binds (TexImage / CLUT loads), viewport nodes skipped in the draw pass (culled). */
+typedef struct { unsigned upd, scr0, scene, scr1, emit, sync, idle, nodes, meas, mcalc, wraps, ops, draws, texs, culled; } FCost;
+typedef struct { unsigned n, hist[64], max; unsigned long long sum; FCost c; unsigned long long w[8]; } FStat;
+static FCost fc;                                /* the frame being made */
+static FStat fs_per, fs_tr, fs_win;
+static void fstat_add(FStat *s, unsigned period) {
+	unsigned b = period / 1000; if (b > 63) b = 63;
+	s->hist[b]++; s->n++; s->sum += period; if (period > s->max) s->max = period;
+	s->c.upd += fc.upd; s->c.scr0 += fc.scr0; s->c.scene += fc.scene; s->c.scr1 += fc.scr1; s->c.emit += fc.emit; s->c.sync += fc.sync; s->c.idle += fc.idle;
+	s->w[0] += fc.nodes; s->w[1] += fc.meas; s->w[2] += fc.mcalc; s->w[3] += fc.wraps; s->w[4] += fc.ops; s->w[5] += fc.draws; s->w[6] += fc.texs; s->w[7] += fc.culled;
+}
+static unsigned fstat_pct(const FStat *s, unsigned pct) {     /* ms bucket holding that percentile (63 = 63 ms or more) */
+	unsigned want = (s->n * pct + 99) / 100, acc = 0;
+	for (int b = 0; b < 64; b++) { acc += s->hist[b]; if (acc >= want) return b; }
+	return 63;
+}
+static void fstat_log(FStat *s, const char *when) {
+	if (s->n >= 2) {
+		unsigned n = s->n;
+		lr_printf("frames", "%s n=%u avg_us=%u p50_ms=%u p90_ms=%u p99_ms=%u max_us=%u | us/frame upd=%u scr0=%u scene=%u scr1=%u emit=%u sync=%u idle=%u | per frame nodes=%u meas=%u mcalc=%u wraps=%u ops=%u draws=%u texs=%u culled=%u",
+		          when, n, (unsigned)(s->sum / n), fstat_pct(s, 50), fstat_pct(s, 90), fstat_pct(s, 99), s->max,
+		          s->c.upd / n, s->c.scr0 / n, s->c.scene / n, s->c.scr1 / n, s->c.emit / n, s->c.sync / n, s->c.idle / n,
+		          (unsigned)(s->w[0] / n), (unsigned)(s->w[1] / n), (unsigned)(s->w[2] / n), (unsigned)(s->w[3] / n), (unsigned)(s->w[4] / n), (unsigned)(s->w[5] / n), (unsigned)(s->w[6] / n), (unsigned)(s->w[7] / n));
+	}
+	memset(s, 0, sizeof *s);
+}
+
 static void leave(const char *reason) __attribute__((noreturn));
 static void fatal(const char *msg) __attribute__((noreturn));
 
@@ -627,6 +660,7 @@ static void *gu_mem(int size) { gu_room(size); return sceGuGetMemory(size); }
 static float g_rot, g_rcx, g_rcy, g_alpha = 1;
 static unsigned g_mulc(unsigned c) { return g_alpha >= 1 ? c : (c & 0xFFFFFF) | ((unsigned)((c >> 24) * g_alpha + .5f) << 24); }
 static void gu_draw(int prim, int vtype, int n, const void *idx, void *vv) {
+	fc.draws++;
 	if (g_rot == 0 && g_alpha >= 1) { sceGuDrawArray(prim, vtype, n, idx, vv); return; }
 	int tex = (vtype & 3) != 0, sz = tex ? (int)sizeof(TV) : (int)sizeof(CV);
 	float cs = cosf(g_rot), sn = sinf(g_rot);
@@ -733,7 +767,7 @@ static int tex_psm(Tex *tx) {
 		if (v != tx->clut_v) { rc_build(&rcs[sp - 1], v, tx->pal, tx->clut); tx->clut_v = v; sceKernelDcacheWritebackRange(tx->clut, 1024); }
 	}
 	sceGuClutMode(GU_PSM_8888, 0, 0xff, 0);
-	sceGuClutLoad(256 / 8, tx->clut);
+	sceGuClutLoad(256 / 8, tx->clut); fc.texs++;
 	return GU_PSM_T8;
 }
 static void s_draw_file(int f, float x, float y, float w, float h, unsigned color);
@@ -750,6 +784,7 @@ static int blit_rgb;    /* ignore the texture's alpha (decoded movie pictures ca
 static int blit_uoff;   /* the picture starts this many texels into the (16-byte aligned) texture row */
 static void blit(void *px, int fmt, int tw, int th, int stride, float x, float y, float w, float h, unsigned color, int linear) {
 	if (debug_flags & 4) return;
+	unsigned e0 = now_us();
 	int bpp = fmt == GU_PSM_8888 ? 4 : fmt == GU_PSM_T8 ? 1 : 2, pw = p2(tw + blit_uoff) > 512 ? 512 : p2(tw + blit_uoff);
 	sceGuTexMode(fmt, 0, 0, 0);
 	sceGuTexFunc(GU_TFX_MODULATE, blit_rgb ? GU_TCC_RGB : GU_TCC_RGBA);
@@ -758,7 +793,7 @@ static void blit(void *px, int fmt, int tw, int th, int stride, float x, float y
 	float sx = w / tw, sy = h / th, cs = cosf(blit_rot), sn = sinf(blit_rot);
 	for (int row = 0; row < th;) {
 		int bh = 1; while (bh * 2 <= th - row && bh * 2 <= 512) bh *= 2;
-		sceGuTexImage(0, pw, bh, stride, (char *)px + row * stride * bpp);
+		sceGuTexImage(0, pw, bh, stride, (char *)px + row * stride * bpp); fc.texs++;
 		sceGuTexFlush();
 		float y0 = y + row * sy, y1 = y + (row + bh) * sy, v0 = 0, v1 = bh;
 		if (blit_vflip) { y0 = y + h - (row + bh) * sy; y1 = y + h - row * sy; v0 = bh; v1 = 0; }
@@ -786,6 +821,7 @@ static void blit(void *px, int fmt, int tw, int th, int stride, float x, float y
 		}
 		row += bh;
 	}
+	fc.emit += now_us() - e0;
 }
 
 /* ---- font */
@@ -891,7 +927,7 @@ static void text_begin(const Font *f) {
 	sceGuClutMode(GU_PSM_8888, 0, 0xff, 0);
 	sceGuClutLoad(256 / 8, clut);
 	sceGuTexMode(GU_PSM_T8, 0, 0, 0);
-	sceGuTexImage(0, atlas_w, h, atlas_w, atlas + (size_t)pg * 512 * atlas_w);
+	sceGuTexImage(0, atlas_w, h, atlas_w, atlas + (size_t)pg * 512 * atlas_w); fc.texs++;
 	sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGBA);
 	sceGuTexFilter(GU_NEAREST, GU_NEAREST);
 	sceGuTexFlush();
@@ -908,6 +944,7 @@ static void draw_line(int fi, float x, float y, const char *origin, const char *
 	int n = 0; const char *q = s;
 	while (*q && (!end || q < end)) { if (*q == MK) { q = mk_step(q, NULL); continue; } utf8(&q); n++; }
 	if (!n) return;
+	unsigned e0 = now_us();
 	text_begin(f);
 	float pgv = 0;
 #ifndef VN_HOST
@@ -967,6 +1004,7 @@ static void draw_line(int fi, float x, float y, const char *origin, const char *
 	}
 	for (int i = 0; i < nr; i++) fill_rect(rx[i], ry[i], rw[i], 1, rc[i]);
 	if (txr_prio && ntxr < TXR_MAX && endx > x + 1) { TxRect *r = &txr[ntxr++]; r->x0 = x; r->x1 = endx + 1; r->y0 = y; r->y1 = y + f->lineh; r->p = txr_prio; }
+	fc.emit += now_us() - e0;
 }
 static void draw_text(int fi, float x, float y, const char *s, const char *end, unsigned color, int shadow) {
 	draw_line(fi, x, y, s, s, end, color, shadow);
@@ -977,6 +1015,7 @@ static void draw_text(int fi, float x, float y, const char *s, const char *end, 
 static int wrap_slack;          /* added to the trailing-space test (screens re-wrapping a measured box: plain greedy) */
 static int wrap(int fi, const char *s, int maxw, const char **ls, const char **le) {
 	const Font *f = &fonts[fi]; int n = 0; TStyle t; ts_init(&t);
+	fc.wraps++;
 	while (*s && n < MAXLINES) {
 		const char *p = s, *brk = NULL; int w = 0; TStyle at_brk = t, tl = t;
 		while (*p && *p != '\n') {
@@ -998,6 +1037,30 @@ static int wrap(int fi, const char *s, int maxw, const char **ls, const char **l
 		if (*s == '\n') s++;
 	}
 	return n;
+}
+/* wrap + each line's width, cached by the text's content (screens lay the same texts out twice a frame, every
+ * frame: wrapping and measuring glyph by glyph was a third of a chat frame). Same results as wrap() + text_w(). */
+#define TL_N 1024
+#define TL_LINES 12
+typedef struct { unsigned long long h; int len, fi, maxw, slack, nl; unsigned short off[2 * TL_LINES]; short lw[TL_LINES]; } TLay;
+static TLay *tl_cache;
+static int text_lay(int fi, const char *t, int maxw, const char **a, const char **b, int *lw) {
+	unsigned long long h = 1469598103934665603ULL; int len = 0;
+	for (const unsigned char *q = (const unsigned char *)t; *q; q++, len++) h = (h ^ *q) * 1099511628211ULL;
+	if (!tl_cache) tl_cache = calloc(TL_N, sizeof *tl_cache);
+	unsigned slot = (unsigned)(h ^ (h >> 29) ^ (unsigned)fi * 0x9E3779B1u ^ (unsigned)maxw * 0x85EBCA77u ^ (unsigned)wrap_slack) & (TL_N - 1);
+	TLay *c = tl_cache ? &tl_cache[slot] : NULL;
+	if (c && c->nl > 0 && c->h == h && c->len == len && c->fi == fi && c->maxw == maxw && c->slack == wrap_slack) {
+		for (int i = 0; i < c->nl; i++) { a[i] = t + c->off[2 * i]; b[i] = t + c->off[2 * i + 1]; lw[i] = c->lw[i]; }
+		return c->nl;
+	}
+	int nl = wrap(fi, t, maxw, a, b);
+	for (int i = 0; i < nl; i++) lw[i] = text_w(&fonts[fi], a[i], b[i]);
+	if (c && nl > 0 && nl <= TL_LINES && len < 65536) {
+		c->h = h; c->len = len; c->fi = fi; c->maxw = maxw; c->slack = wrap_slack; c->nl = nl;
+		for (int i = 0; i < nl; i++) { c->off[2 * i] = (unsigned short)(a[i] - t); c->off[2 * i + 1] = (unsigned short)(b[i] - t); c->lw[i] = (short)lw[i]; }
+	}
+	return nl;
 }
 
 /* ------------------------------------------------------------------------------------------------ scene state */
@@ -1471,6 +1534,7 @@ static int eval_core(int e, int *st, int *sf, int *pn) {
 #define n (*pn)
 	for (;;) {
 		int op = exprs[e++];
+		fc.ops++;
 		switch (op) {
 		case E_END: expr_str = n ? sf[n - 1] : 0; expr_id = n ? st[n - 1] : 0;
 			if (n && sf[n - 1] != 0 && sf[n - 1] != 1 && sf[n - 1] != 4) return truth(st[n - 1], sf[n - 1]);   /* a list is true when not empty, an object always */
@@ -2685,6 +2749,7 @@ static void start_trans(int kind, int d1, int d2, int d3) {
 	{ static int nlog; if (nlog++ < 60) lr_printf("transstart", "kind=%d ms=%d/%d/%d prev=%d new=%d pc=%d", kind & 0xFF, d1, d2, d3, nprev, nshown, pc); }
 	tr_kind = kind & 0xFF; tr_color = ((unsigned)kind >> 8) | 0xFF000000; tr_d1 = d1; tr_d2 = d2; tr_d3 = d3; tr_start = now_ms();
 	tr_frames = 0; tr_us_sum = 0; tr_us_max = 0; tr_last_us = 0;
+	memset(&fs_tr, 0, sizeof fs_tr);
 	set_state(ST_TRANS);
 }
 static void end_trans(void) {
@@ -2695,6 +2760,7 @@ static void end_trans(void) {
 			tr_logged++;
 			lr_printf("trans", "kind=%s ms=%d frames=%u avg_frame_us=%u max_frame_us=%u", tr_kind == 1 ? "dissolve" : tr_kind == 4 ? "shake" : tr_kind == 5 ? "move" : "fade",
 			          tr_kind == 1 || tr_kind == 4 || tr_kind == 5 ? tr_d1 : tr_d1 + tr_d2 + tr_d3, tr_frames, avg, tr_us_max);
+			fstat_log(&fs_tr, "trans");
 		}
 	}
 	interaction();
@@ -2706,6 +2772,7 @@ static void end_trans(void) {
 static int box_lines_unused;    /* say box height in lines (menus: just what the caption needs) */
 /* say box geometry: top y and height for box_lines lines (the game's textbox grows when our text needs more room) */
 static unsigned clip_lines;           /* say pages that did not fit the screen (should stay 0) */
+static unsigned fc_cut;               /* screen texts cut to fit their box (our fonts are relatively bigger) */
 static int clip_seen = -1;
 static int box_h(void) {
 	int lh = LH(FD) > LH(say_font_cur) ? LH(FD) : LH(say_font_cur);
@@ -3094,7 +3161,7 @@ static void render(void) {
 				float w = sinf((float)e * 6.2832f / 100.f) * (0.5f + 0.5f * k);
 				shake_x = tr_d2 * w; shake_y = tr_d3 * w;
 			}
-			draw_scene(shown, nshown); shake_x = shake_y = 0;
+			{ unsigned t0 = now_us(); draw_scene(shown, nshown); fc.scene += now_us() - t0; } shake_x = shake_y = 0;
 			txr_prio = 1; scr_draw(); txr_prio = 0;
 		}
 		move_t = 1;
@@ -3147,7 +3214,7 @@ static void render(void) {
 		fill_rect(SCR_W - w - 18, 4, w + 12, h + 6, 0xC0000000);
 		draw_text(FU, SCR_W - w - 12, 7, notice_txt, NULL, 0xFFFFFFFF, 1);
 	} else notice_until = 0;
-	sceGuFinish(); sceGuSync(0, 0);
+	{ unsigned t0 = now_us(); sceGuFinish(); sceGuSync(0, 0); fc.sync += now_us() - t0; }
 	pspurp_flip_present(&flip, buf);
 	movie_sync();
 	if (state == ST_TRANS) {
@@ -3527,8 +3594,9 @@ static void log_stats(const char *when) {
 	          vn_audio_stats.max_read_us, vn_audio_stats.reopens);
 	struct mallinfo mi = mallinfo();
 	lr_printf("heap", "%s in_use_kb=%u", when, (unsigned)mi.uordblks / 1024);
+	fstat_log(&fs_per, when);
 	lr_printf("audiodbg", "%s | %s", vn_audio_debug(0), vn_audio_debug(1));
-	lr_printf("text", "%s clipped_pages=%u choice_cut=%u", when, clip_lines, choice_cut);
+	lr_printf("text", "%s clipped_pages=%u choice_cut=%u screen_text_cut=%u", when, clip_lines, choice_cut, fc_cut);
 	lr_printf("io", "%s reads=%u kb=%u avg_read_us=%u background_loads=%u max_background_us=%u", when, io_reads, io_bytes / 1024, io_reads ? io_us / io_reads : 0, lq_loads, lq_us_max);
 	if (nmovie) lr_printf("movie", "%s opens=%u frames=%u loops=%u late=%u max_decode_us=%u max_read_us=%u", when, vn_movie_stats.opens, vn_movie_stats.frames,
 	                      vn_movie_stats.loops, vn_movie_stats.late, vn_movie_stats.max_decode_us, vn_movie_stats.max_read_us);
@@ -3705,12 +3773,28 @@ int main(int argc, char *argv[]) {
 	lr_set_gate(mem_ok_gate);
 	mem_low();
 	while (!exit_requested) {
-		wd_where = 0; update();
+		unsigned f0 = now_us();
+		memset(&fc, 0, sizeof fc);
+		wd_where = 0; update(); fc.upd = now_us() - f0;
 		wd_where = 1; loader_collect();
 		wd_where = 2; preload_tick();
 		wd_where = 3;
 		wd_where = 4; render(); wd_where = 5;
+		unsigned f1 = now_us();
 		if (debug_flags & 8) sceDisplayWaitVblankStart(); else pspurp_flip_pace(&flip);
+		{	/* frame cost windows: periodic, this transition, and the shown-screen set (logged when it changes) */
+			unsigned f2 = now_us(); fc.idle = f2 - f1;
+			static unsigned last_f2; unsigned period = last_f2 ? f2 - last_f2 : f2 - f0; last_f2 = f2;
+			fstat_add(&fs_per, period); if (state == ST_TRANS) fstat_add(&fs_tr, period);
+			static unsigned win_sig; static char win_name[48]; static int win_logs;
+			unsigned sig = 0; for (int i = 0; i < nsshown; i++) sig = sig * 31 + (unsigned)sshown[i].scr * 2 + 1;
+			if (sig != win_sig) {
+				if (fs_win.n >= 30 && win_logs < 400) { char w[64]; snprintf(w, sizeof w, "screen:%s", win_name); fstat_log(&fs_win, w); win_logs++; }
+				memset(&fs_win, 0, sizeof fs_win); win_sig = sig;
+				snprintf(win_name, sizeof win_name, "%s", nsshown ? str[sdefs[sshown[nsshown - 1].scr].name] : "-");
+			}
+			fstat_add(&fs_win, period);
+		}
 		if (now_ms() - last_stats > 30000) { last_stats = now_ms(); log_stats("periodic"); }
 		if (memhold_until && (int)(now_ms() - memhold_until) >= 0) {      /* debug: memfree.txt's hold is over */
 			memhold_until = 0; while (memhold_n) sceKernelFreePartitionMemory(memhold[--memhold_n]);
