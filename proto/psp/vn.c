@@ -1,7 +1,8 @@
 /* PSPURP Ren'Py-subset player (prototype). MIT.
  * Plays the output of proto/convert.py: script.bin + img/*.tex + aud/*.mp3|pcm + font.bin.
  * argv[1] = game folder (else the EBOOT's folder), argv[2] = EBOOT to return to. L+R+Start quits.
- * Cross: advance / choose. Start: Save/Load/Quit menu. R held: skip. Circle: back in menus. */
+ * Cross: advance / choose. Start: Save/Load/Quit menu. Triangle held: skip. Square: history. Circle: back in menus (say: hide the box; mouse mode: game menu, L hides the box).
+ * Mouse mode: stick = cursor, Cross = click, d-pad Up/Down = wheel, Left/Right/L/R = focus moves (hide the cursor), Select+R toggles. */
 #include <pspkernel.h>
 #include <pspdisplay.h>
 #include <pspgu.h>
@@ -171,6 +172,7 @@ enum { OP_SAY = 1, OP_SHOW, OP_SCENE, OP_HIDE, OP_WITH, OP_PLAY, OP_STOP, OP_PAU
        OP_JUMPV, OP_LEAVE, OP_ARET, OP_AUTOSAVE,         /* python blocks (pycompile.py): jump/call by name, leave / end a screen action subroutine */
        OP_EVAL, OP_SETL, OP_PRET, OP_LOG,                /* classes and objects (pyobj.c): call statement, set local, function return, print() */
        OP_SCALL, OP_FRCLR,                               /* a call that may interact (VM frame, pyobj.c vm_enter), leave every frame (renpy.jump) */
+       OP_SAYNW,                                         /* who(what, interact=False): the box is shown under the next interaction */
        OP_SCREEN = 64 /* screen.c */ };
 enum { E_END, E_INT, E_VAR, E_STR, E_BIN, E_NOT, E_NEG, E_RAND, E_CHOICE, E_LIST, E_DICT, E_IN, E_LEN, E_INDEX, E_APPEND, E_REMOVE, E_CLEAR, E_SETITEM, E_ADD, E_PLAYING,
        E_TIME, E_SHUFFLE, E_PICK, E_FLT, E_SCRSHOWN };       /* value types: 0 int, 1 string id, 2 list, 3 dict, 4 float (bits) */
@@ -859,6 +861,10 @@ typedef struct { int size, lineh, asc, n; Glyph *g; } Font;
 #define MAXFONT 96             /* atlas entries (the converter merges sizes down to 12 for the PSP, 96 at original scale) */
 static Font fonts[MAXFONT];
 static unsigned char *atlas; static int atlas_w, atlas_h;
+typedef struct { unsigned cp; int file; } Emoji;
+static Emoji *emoji; static int nemoji, emoji_px = 1, emoji_asc;
+static struct { unsigned cp; char *name; } *inl_img; static int ninl_img;
+static void draw_tex2(Tex *tx, float x, float y, float scx, float scy, unsigned color);    /* font.bin EMJ1: code point -> picture file (rendered at emoji_px) */
 static unsigned int __attribute__((aligned(16))) clut[256];
 
 static void load_font(void) {
@@ -880,9 +886,55 @@ static void load_font(void) {
 	atlas = memalign(16, ol);
 	if (uncompress(atlas, &ol, p, zl) != Z_OK) fatal("font atlas corrupt");
 	sceKernelDcacheWritebackRange(atlas, ol);
-	for (int i = 0; i < 256; i++) clut[i] = (unsigned)i << 24 | 0xFFFFFF;
+	/* glyph edge alpha through a contrast curve (alpha^TEXT_GAMMA): thin 13 px strokes come out darker and
+	 * crisper instead of mostly grey; the layout and sizes are unchanged */
+#ifndef TEXT_GAMMA
+#define TEXT_GAMMA 0.7f
+#endif
+	for (int i = 0; i < 256; i++) {
+		int a = i ? (int)(255.f * powf(i / 255.f, TEXT_GAMMA) + 0.5f) : 0;
+		clut[i] = (unsigned)(a > 255 ? 255 : a) << 24 | 0xFFFFFF;
+	}
 	sceKernelDcacheWritebackRange(clut, sizeof clut);
+	p += zl;
+	if (p + 12 <= b + len && !memcmp(p, "EMJ1", 4)) {     /* colour emoji: pictures drawn in place of blank glyphs */
+		p += 4; emoji_px = RD(unsigned short); emoji_asc = RD(unsigned short); int ne = RD(unsigned);
+		if (ne > 0 && ne <= (int)((b + len - p) / 8)) {     /* (a table too long to be real: the rest of font.bin is unreadable anyway) */
+			emoji = malloc(ne * sizeof *emoji);
+			for (int i = 0; i < ne; i++) { emoji[i].cp = RD(unsigned); emoji[i].file = RD(int); }
+			nemoji = ne;
+		}
+		if (p + 8 <= b + len && !memcmp(p, "IMG1", 4)) {     /* {image=NAME} text tags: NAME -> the code point of its picture */
+			p += 4; int ni = RD(unsigned);
+			if (ni > 0 && ni < 4096) {
+				inl_img = malloc(ni * sizeof *inl_img);
+				for (int i = 0; i < ni && p + 5 <= b + len; i++) {
+					inl_img[i].cp = RD(unsigned); int l = *p++;
+					if (p + l > b + len) break;
+					inl_img[i].name = malloc(l + 1); memcpy(inl_img[i].name, p, l); inl_img[i].name[l] = 0; p += l; ninl_img = i + 1;
+				}
+			}
+		}
+	}
 	free(b);
+}
+/* UTF-8 of the inline picture for an {image=NAME} tag at s ("{image=" ... "}"), into out; 0 = not one */
+static int inline_img_utf8(const char *s, const char *close, char *out) {
+	if (strncmp(s, "{image=", 7)) return 0;
+	const char *n = s + 7; while (*n == ' ') n++;
+	const char *e = close; while (e > n && e[-1] == ' ') e--;
+	for (int i = 0; i < ninl_img; i++)
+		if ((int)strlen(inl_img[i].name) == e - n && !memcmp(inl_img[i].name, n, e - n)) {
+			unsigned c = inl_img[i].cp;
+			out[0] = 0xF0 | c >> 18; out[1] = 0x80 | (c >> 12 & 63); out[2] = 0x80 | (c >> 6 & 63); out[3] = 0x80 | (c & 63);
+			return 4;
+		}
+	return 0;
+}
+static int emoji_file(unsigned cp) {
+	int lo = 0, hi = nemoji - 1;
+	while (lo <= hi) { int m = (lo + hi) / 2; if (emoji[m].cp == cp) return emoji[m].file; if (emoji[m].cp < cp) lo = m + 1; else hi = m - 1; }
+	return -1;
 }
 
 static const Glyph *glyph(const Font *f, unsigned cp) {
@@ -970,6 +1022,8 @@ static unsigned col_alpha(unsigned c, int pct) { return pct >= 100 ? c : (c & 0x
 static void draw_line(int fi, float x, float y, const char *origin, const char *s, const char *end, unsigned color, int shadow) {
 	if (debug_flags & 2) return;
 	const Font *f = &fonts[fi];
+	x = floorf(x + 0.5f); y = floorf(y + 0.5f);     /* whole pixels: the atlas is sampled 1:1 (nearest), so a fractional
+	                                                  * origin dropped or doubled glyph columns at random */
 	int n = 0; const char *q = s;
 	while (*q && (!end || q < end)) { if (*q == MK) { q = mk_step(q, NULL); continue; } utf8(&q); n++; }
 	if (!n) return;
@@ -986,6 +1040,7 @@ static void draw_line(int fi, float x, float y, const char *origin, const char *
 	static const signed char off4[4][2] = { {-1,0},{1,0},{0,-1},{0,1} };
 	int npass = outline == 1 ? 5 : outline ? 9 : shadow ? 2 : 1;
 	float rx[64], rw[64], ry[64]; unsigned rc[64]; int nr = 0; float endx = x;
+	float ex_[32], ek_[32]; int ef_[32], ea_[32], ne_ = 0;
 	for (int pass = 0; pass < npass; pass++) {
 		int main_pass = pass == npass - 1;
 		float ox = 0, oy = 0;
@@ -998,9 +1053,14 @@ static void draw_line(int fi, float x, float y, const char *origin, const char *
 		if (nit) tv = sceGuGetMemory(nit * 2 * 6 * sizeof(TV));
 		for (q = s; *q && (!end || q < end);) {
 			if (*q == MK) { q = mk_step(q, &t); continue; }
-			const Glyph *g = glyph(f, utf8(&q));
+			unsigned cp_ = utf8(&q);
+			const Glyph *g = glyph(f, cp_);
 			if (!g) continue;
 			int sz = ts_size(&t); float k_ = sz / 100.f;
+			if (cp_ >= 0x2100 && nemoji && g->cp == cp_ && g->w <= 2) {      /* a colour emoji: its picture after the text */
+				int ef = emoji_file(cp_);
+				if (ef >= 0 && main_pass && ne_ < 32) { ex_[ne_] = cx; ek_[ne_] = f->size * k_ / emoji_px; ef_[ne_] = ef; ea_[ne_] = t.na ? t.alpha[t.na - 1] : 100; ne_++; }
+			}
 			unsigned col = t.nc ? (t.col[t.nc - 1] | 0) : color;
 			if (t.nc && !(col >> 24)) col |= 0xFF000000;
 			col = col_alpha(col, t.na ? t.alpha[t.na - 1] : 100);
@@ -1031,6 +1091,13 @@ static void draw_line(int fi, float x, float y, const char *origin, const char *
 		if (kt) { sceGuTexFilter(GU_LINEAR, GU_LINEAR); gu_draw(GU_TRIANGLES, TVT, kt, 0, tv); sceGuTexFilter(GU_NEAREST, GU_NEAREST); }
 		endx = cx;
 	}
+	for (int i = 0; i < ne_; i++) {
+		if (ef_[i] >= nfile || files[ef_[i]].kind != 0) continue;
+		Tex *tx = find_tex(ef_[i]); if (!tx) tx = load_tex(ef_[i], 0);
+		if (!tx) continue;
+		FileRec *fr = &files[ef_[i]];
+		draw_tex2(tx, ex_[i] + fr->ox * ek_[i], y + f->asc - emoji_asc * ek_[i] + fr->oy * ek_[i], ek_[i], ek_[i], col_alpha(0x00FFFFFF | (color & 0xFF000000), ea_[i]));
+	}
 	for (int i = 0; i < nr; i++) fill_rect(rx[i], ry[i], rw[i], 1, rc[i]);
 	if (txr_prio && ntxr < TXR_MAX && endx > x + 1) { TxRect *r = &txr[ntxr++]; r->x0 = x; r->x1 = endx + 1; r->y0 = y; r->y1 = y + f->lineh; r->p = txr_prio; }
 	fc.emit += now_us() - e0;
@@ -1059,6 +1126,9 @@ static int wrap(int fi, const char *s, int maxw, const char **ls, const char **l
 			if (w > maxw) {              /* a first word wider than the line stays whole (Ren'Py: it overflows); CJK breaks anywhere */
 				if (brk) { p = brk; tl = at_brk; break; }
 				if (cp >= 0x2E80 && c0 > s) { p = c0; break; }
+#if SCR_W < 1280
+				if (c0 - s >= 12) { p = c0; break; }   /* PSP: our text is relatively bigger - a long word (a link) breaks rather than run out of its box; short ones stay whole */
+#endif
 			}
 		}
 		ls[n] = s; le[n] = p; n++; t = tl;
@@ -1231,11 +1301,29 @@ static int ent_active(const Tag *t, const Shown *s, int j) {
 }
 
 /* ---- ATL evaluation: the state at time e (ms) is computed from the start every frame (stateless) */
-enum { AP_XPOS = 1, AP_YPOS, AP_XANCHOR, AP_YANCHOR, AP_XOFF, AP_YOFF, AP_ZOOM, AP_XZOOM, AP_YZOOM, AP_ALPHA, AP_ROT, AP_CROPX, AP_CROPY, AP_CROPW, AP_CROPH, AP_N };
+enum { AP_XPOS = 1, AP_YPOS, AP_XANCHOR, AP_YANCHOR, AP_XOFF, AP_YOFF, AP_ZOOM, AP_XZOOM, AP_YZOOM, AP_ALPHA, AP_ROT, AP_CROPX, AP_CROPY, AP_CROPW, AP_CROPH,
+       AP_AROUNDX, AP_AROUNDY, AP_ANGLE, AP_RADIUS, AP_XSIZE, AP_YSIZE, AP_XTILE, AP_YTILE,
+       AP_POLAR, AP_N };   /* AP_POLAR: 1 once angle/radius were set; sizes/crop w 0 = unset */
 typedef struct { float v[AP_N]; unsigned char rel[AP_N]; float dim[AP_N]; } AtlState;   /* dim: px of 1.0 for fractions */
 static float atl_f(int w) { union { int i; float f; } u; u.i = w; return u.f; }
 static float atl_px(const AtlState *a, int k) { return a->rel[k] ? a->v[k] * a->dim[k] : a->v[k]; }
-static void atl_put(AtlState *a, int pw, float v) { int k = pw & 255; if (k > 0 && k < AP_N) { a->v[k] = v; a->rel[k] = (pw & 256) ? 1 : 0; } }
+static void atl_put(AtlState *a, int pw, float v) { int k = pw & 255; if (k > 0 && k < AP_N) { a->v[k] = v; a->rel[k] = (pw & 256) ? 1 : 0; if (k == AP_ANGLE || k == AP_RADIUS) a->v[AP_POLAR] = 1; } }
+/* polar coordinates (around/angle/radius): Ren'Py sets the position from them, angle 0 = up, clockwise */
+static void atl_polar(AtlState *a) {
+	if (a->v[AP_POLAR] == 0) return;
+	float r = a->v[AP_RADIUS], an = a->v[AP_ANGLE] * 0.017453293f;
+	a->v[AP_XPOS] = atl_px(a, AP_AROUNDX) + r * sinf(an); a->rel[AP_XPOS] = 0;
+	a->v[AP_YPOS] = atl_px(a, AP_AROUNDY) - r * cosf(an); a->rel[AP_YPOS] = 0;
+}
+/* crop rectangle (x, y, w, h) inside a w x h child; 0 = no crop */
+static int atl_crop_rect(const AtlState *a, float w, float h, float *cr) {
+	if (!(a->v[AP_CROPW] > 0) || !(a->v[AP_CROPH] > 0) || w <= 0 || h <= 0) return 0;
+	float x = a->rel[AP_CROPX] ? a->v[AP_CROPX] * w : a->v[AP_CROPX], y = a->rel[AP_CROPY] ? a->v[AP_CROPY] * h : a->v[AP_CROPY];
+	float cw = a->rel[AP_CROPW] ? a->v[AP_CROPW] * w : a->v[AP_CROPW], ch = a->rel[AP_CROPH] ? a->v[AP_CROPH] * h : a->v[AP_CROPH];
+	if (x < 0) x = 0; if (y < 0) y = 0; if (x + cw > w) cw = w - x; if (y + ch > h) ch = h - y;
+	if (cw <= 0 || ch <= 0) return 0;
+	cr[0] = x; cr[1] = y; cr[2] = cw; cr[3] = ch; return 1;
+}
 /* a property value word: float bits, or (flag 512) an expression evaluated now: a float is a fraction for
  * positions / anchors, an int is game pixels (scaled to the PSP like the converter does for constants) */
 
@@ -1267,6 +1355,7 @@ static float atl_block(const int *w, int len, float e, AtlState *a, int depth) {
 				for (int k = 0; k < n; k++) {
 					int pw = pv[2 * k]; float to = atl_val(&pw, pv[2 * k + 1]); int id = pw & 255;
 					if (id <= 0 || id >= AP_N) continue;
+					if (id == AP_ANGLE || id == AP_RADIUS) a->v[AP_POLAR] = 1;
 					if (((pw & 256) ? 1 : 0) == a->rel[id]) a->v[id] += (to - a->v[id]) * t;
 					else { float from = atl_px(a, id), tpx = (pw & 256) ? to * a->dim[id] : to; a->v[id] = from + (tpx - from) * t; a->rel[id] = 0; }
 				}
@@ -1312,9 +1401,10 @@ static void atl_eval(int prog, unsigned t0, float img_w, float img_h, AtlState *
 	a->v[AP_ZOOM] = a->v[AP_XZOOM] = a->v[AP_YZOOM] = a->v[AP_ALPHA] = 1.f;
 	if (atl_pos_unset) a->v[AP_XPOS] = a->v[AP_YPOS] = a->v[AP_XANCHOR] = a->v[AP_YANCHOR] = NAN;   /* (screens: only what the transform sets) */
 	if (atl_base_cur) { memcpy(a->v, atl_base_cur->v, sizeof a->v); memcpy(a->rel, atl_base_cur->rel, sizeof a->rel); atl_base_cur = NULL; }
-	a->dim[AP_XPOS] = gw; a->dim[AP_YPOS] = gh; a->dim[AP_XANCHOR] = img_w; a->dim[AP_YANCHOR] = img_h;
+	a->dim[AP_XPOS] = a->dim[AP_AROUNDX] = a->dim[AP_XSIZE] = gw; a->dim[AP_YPOS] = a->dim[AP_AROUNDY] = a->dim[AP_YSIZE] = gh; a->dim[AP_XANCHOR] = img_w; a->dim[AP_YANCHOR] = img_h;
 	if (prog < 0 || prog >= natl) return;
 	atl_block(&atl_words[prog], natl - prog, (float)(now_ms() - t0), a, 0);
+	atl_polar(a);
 }
 
 static int cam_prog = -1; static unsigned cam_t0;   /* camera: an ATL program applied to the master layer */
@@ -1356,6 +1446,7 @@ static void draw_shown(const Shown *s, unsigned alpha_mul) {
 	float zoom = (flip ? -pl.zoom : pl.zoom) / 1000.f, zoom_y = zoom;
 	int first = 1; float x0 = 0, y0 = 0, W = 0;
 	AtlState as;
+	float cr[4] = { 0, 0, 0, 0 }; int clip = 0, clipped = 0, ntx = 1, nty = 1;     /* ATL crop / tile */
 	if (atl) {
 		int j0 = 0; while (j0 < t->n && !ent_active(t, s, j0)) j0++;
 		int f0i = j0 < t->n ? ent_file(t->e[j0].file) : -1;
@@ -1365,6 +1456,14 @@ static void draw_shown(const Shown *s, unsigned alpha_mul) {
 		float zx = as.v[AP_ZOOM] * as.v[AP_XZOOM], zy = as.v[AP_ZOOM] * as.v[AP_YZOOM];
 		flip = zx < 0; blit_vflip_next = zy < 0; zoom = flip ? -zx : zx; zoom_y = zy < 0 ? -zy : zy;
 		float a = as.v[AP_ALPHA]; pl.alpha = (short)(a < 0 ? 0 : a > 1 ? 1000 : a * 1000);
+		/* Ren'Py order: crop, then size (xsize/ysize scale the cropped child), zoom, tile */
+		float iw = f0 ? f0->ow : 0, ih = f0 ? f0->oh : 0;
+		cr[2] = iw; cr[3] = ih; clip = atl_crop_rect(&as, iw, ih, cr);
+		float xs = atl_px(&as, AP_XSIZE), ys = atl_px(&as, AP_YSIZE);
+		if (xs > 0 && cr[2] > 0) { zoom *= xs / cr[2]; if (!(ys > 0)) zoom_y *= xs / cr[2]; }    /* one side: aspect kept */
+		if (ys > 0 && cr[3] > 0) { zoom_y *= ys / cr[3]; if (!(xs > 0)) zoom *= ys / cr[3]; }
+		ntx = as.v[AP_XTILE] >= 2 ? (int)as.v[AP_XTILE] : 1; nty = as.v[AP_YTILE] >= 2 ? (int)as.v[AP_YTILE] : 1;
+		if (ntx > 16) ntx = 16; if (nty > 16) nty = 16;
 	}
 	for (int j = 0; j < t->n; j++) {
 		if (!ent_active(t, s, j)) continue;
@@ -1376,10 +1475,12 @@ static void draw_shown(const Shown *s, unsigned alpha_mul) {
 		if (first) {
 			W = fow * zoom; float H = foh * zoom_y;
 			if (atl) {
-				as.dim[AP_XANCHOR] = W; as.dim[AP_YANCHOR] = H;
-				x0 = gx + atl_px(&as, AP_XPOS) + as.v[AP_XOFF] - (as.rel[AP_XANCHOR] ? as.v[AP_XANCHOR] * W : as.v[AP_XANCHOR] * zoom) + shake_x;
-				y0 = gy + atl_px(&as, AP_YPOS) + as.v[AP_YOFF] - (as.rel[AP_YANCHOR] ? as.v[AP_YANCHOR] * H : as.v[AP_YANCHOR] * zoom_y) + shake_y;
-				blit_rot = as.v[AP_ROT] * 0.017453293f; blit_cx = x0 + W / 2; blit_cy = y0 + H / 2;
+				float Wv = (clip ? cr[2] : fow) * zoom * ntx, Hv = (clip ? cr[3] : foh) * zoom_y * nty;   /* the visible box */
+				as.dim[AP_XANCHOR] = Wv; as.dim[AP_YANCHOR] = Hv;
+				x0 = gx + atl_px(&as, AP_XPOS) + as.v[AP_XOFF] - (as.rel[AP_XANCHOR] ? as.v[AP_XANCHOR] * Wv : as.v[AP_XANCHOR] * zoom) + shake_x;
+				y0 = gy + atl_px(&as, AP_YPOS) + as.v[AP_YOFF] - (as.rel[AP_YANCHOR] ? as.v[AP_YANCHOR] * Hv : as.v[AP_YANCHOR] * zoom_y) + shake_y;
+				blit_rot = as.v[AP_ROT] * 0.017453293f; blit_cx = x0 + Wv / 2; blit_cy = y0 + Hv / 2;
+				if (clip) { x0 -= cr[0] * zoom; y0 -= cr[1] * zoom_y; }     /* the image origin: the crop's corner at the box */
 			} else { x0 = pl.x - pl.xa / 1000.f * W + shake_x; y0 = pl.y - pl.ya / 1000.f * H + shake_y; }
 			first = 0;
 			if (s->layer == 0 && cam_prog < -1) {          /* camera: zoom and move the whole master layer */
@@ -1398,6 +1499,13 @@ static void draw_shown(const Shown *s, unsigned alpha_mul) {
 					x0 = ox + (x0 - ox) * t; y0 = oy + (y0 - oy) * t; break;
 				}
 			}
+			if (clip) {           /* crop: clip to the box (inside the game area) */
+				float cx = x0 + cr[0] * zoom, cy = y0 + cr[1] * zoom_y, cw = cr[2] * zoom * ntx, ch = cr[3] * zoom_y * nty;
+				float x1 = cx + cw < gx + gw ? cx + cw : gx + gw, y1 = cy + ch < gy + gh ? cy + ch : gy + gh;
+				if (cx < gx) cx = gx; if (cy < gy) cy = gy;
+				if (x1 <= cx || y1 <= cy) { blit_rot = 0; blit_vflip_next = 0; return; }
+				sceGuScissor((int)cx, (int)cy, (int)(x1 - cx + .5f), (int)(y1 - cy + .5f)); clipped = 1;
+			}
 		}
 		unsigned a = (unsigned)(pl.alpha * alpha_mul / 1000);
 		if (a > 255) a = 255;
@@ -1415,11 +1523,15 @@ static void draw_shown(const Shown *s, unsigned alpha_mul) {
 			float H = fr->oh * zoom_y;
 			float lx = flip ? x0 + W - (fr->ox + fr->w * tx->extra / 1000.f) * zoom : x0 + fr->ox * zoom;   /* layer mirrored in the canvas */
 			float ly = blit_vflip ? y0 + H - (fr->oy + fr->h * tx->extra / 1000.f) * zoom_y : y0 + fr->oy * zoom_y;
-			draw_tex2(tx, lx, ly, zoom, zoom_y, a << 24 | 0xFFFFFF);
+			float tw = (clip ? cr[2] : fr->ow) * zoom, th = (clip ? cr[3] : fr->oh) * zoom_y;    /* xtile/ytile: repeats */
+			for (int ty = 0; ty < nty; ty++) for (int tx_ = 0; tx_ < ntx; tx_++) {
+				draw_tex2(tx, lx + tx_ * tw, ly + ty * th, zoom, zoom_y, a << 24 | 0xFFFFFF);
+			}
 			blit_flip = 0; blit_vflip = 0;
 		}
 	}
 	blit_rot = 0; blit_vflip_next = 0;
+	if (clipped) { if (gw < SCR_W || gh < SCR_H - 2) sceGuScissor(gx, gy, gw, gh); else sceGuScissor(0, 0, SCR_W, SCR_H); }
 }
 
 static void draw_scene(Shown *s, int n) {
@@ -1443,9 +1555,11 @@ static int act_mode, act_pc, act_state;      /* a screen action subroutine is ru
 static int save_game(int slot);
 #define SLOTS 6               /* save slots (the last one takes the game's own renpy.save checkpoints) */
 static void scr_load(void); static int scr_input(void); static int scr_title_on;
+static int scr_saved_list(const char **names, int *layers, int max); static void scr_restore(const char *name, int layer);   /* shown screens in saves (SCR1) */
 static int state = ST_TITLE, pc, interact_pc, stack[64], sp;
 /* say */
 static int say_char = -1, say_text = -1, say_page, box_hidden;
+static int say_keep;      /* a say without interaction (interact=False): its box stays under the next screen / pause */
 static char say_buf[2048];
 static const char *ls[MAXLINES], *le[MAXLINES]; static int nlines;
 static unsigned say_start;
@@ -1475,10 +1589,51 @@ static unsigned tr_frames, tr_us_sum, tr_us_max, tr_last_us, tr_logged, tr_slow_
 static int autoplay_ms, autoplay_skip; static unsigned state_since;
 static int skipping;
 /* preferences (prefs.bin in the game folder) */
-typedef struct { char magic[4]; int cps, afm, music, sfx, voice, textsize; } Prefs;   /* textsize: 0 small 1 normal 2 large */
-static Prefs prefs = { "RVP2", 60, 0, 70, 80, 100, 1 };
-static const int cps_steps[] = { 0, 120, 60, 30 };            /* Instant / Fast / Normal / Slow */
-static const char *const cps_names[] = { "Instant", "Fast", "Normal", "Slow" };
+/* textsize: 0 small 1 normal 2 large; mouse: the virtual cursor (stick) on; mspeed 1..5 (fields after textsize were
+ * added later: a shorter prefs.bin loads with their defaults) */
+/* mdef: 1 = written by a player whose mouse default is on (an older prefs.bin's mouse = 0 was only the old default,
+ * so it loads as on once; turned off since, it stays off) */
+typedef struct { char magic[4]; int cps, afm, music, sfx, voice, textsize, mouse, mspeed, mdef, cdef; } Prefs;
+#define PREFS_V2_SIZE 28
+static Prefs prefs = { "RVP2", -1, 0, 70, 80, 100, 1, 1, 3, 1, 1 };    /* cps -1: the game's own text speed */
+/* mouse mode (Preferences > Mouse cursor): the analog stick moves a cursor, Cross clicks what is under it, Circle
+ * is the right click. m_active: the stick moved last (the hover drives the focus, the cursor shows); a d-pad Left / Right or L press
+ * gives the focus back to the d-pad where there is a focus to move (the cursor hides, as Ren'Py hides the mouse on keyboard use, and waits on the focus: m_focus_pos). Up / Down are the mouse wheel while it shows. Built-in lists
+ * (title, game menu, slots, preferences, choices) register their rows as hit boxes while drawing (mh[]); screens
+ * hit-test their focus list (screen.c). */
+static float m_x = SCR_W / 2, m_y = SCR_H / 2;
+static int m_active, m_warp;     /* m_warp: put the cursor on the selected row (just turned on: the row stays selected) */
+static int m_on(void) { return prefs.mouse && m_active; }
+typedef struct { short x, y, w, h, i; } MHit;
+static MHit mh[48]; static int nmh, mh_gen, list_gen;
+static void mhit_add(int x, int y, int w, int h, int i) {
+	if (nmh < (int)(sizeof mh / sizeof mh[0])) { MHit *m = &mh[nmh++]; m->x = x; m->y = y; m->w = w; m->h = h; m->i = i; }
+	mh_gen = list_gen;
+}
+/* mouse mode: the keyboard's key cells as hit boxes (registered while drawing; row KB_ROWS = Space / Del / Enter) */
+static struct { short x, y, w, h; signed char r, c; } kbhit[96]; static int nkbhit;
+static int kb_hit(void) {
+	for (int k = 0; k < nkbhit; k++) if (m_x >= kbhit[k].x && m_x < kbhit[k].x + kbhit[k].w && m_y >= kbhit[k].y && m_y < kbhit[k].y + kbhit[k].h) return k;
+	return -1;
+}
+static int mhit_list(void) {         /* the list row under the cursor (-1: none, or the rows drawn were another list's) */
+	if (mh_gen != list_gen) return -1;
+	for (int k = nmh - 1; k >= 0; k--) { MHit *m = &mh[k]; if (m_x >= m->x && m_x < m->x + m->w && m_y >= m->y && m_y < m->y + m->h) return m->i; }
+	return -1;
+}
+#define NCPS 5
+static const int cps_steps[NCPS] = { -1, 0, 120, 60, 30 };      /* Game default / Instant / Fast / Normal / Slow */
+static const char *const cps_names[NCPS] = { "Game default", "Instant", "Fast", "Normal", "Slow" };
+/* the text speed in use (0: instant): the PSP setting, or with "Game default" the game's preferences.text_cps (the
+ * converter starts it at the game's default / config.default_text_cps, Ren'Py's 0 = instant without one; the game may
+ * change it, it is kept in persistent.bin like Ren'Py's preferences) */
+static int cps_var = -2; static int vi(int v, int f);
+static int text_cps(void) {
+	if (prefs.cps >= 0) return prefs.cps;
+	if (cps_var == -2) cps_var = var_by_name("preferences.text_cps");
+	if (cps_var < 0 || cps_var >= nvar || (var_str[cps_var] && var_str[cps_var] != 4)) return 0;
+	int v = vi(vars[cps_var], var_str[cps_var]); return v > 0 ? v : 0;
+}
 static const char *const afm_names[] = { "Off", "Slow", "Normal", "Fast" };
 /* history */
 #define HIST 64
@@ -1516,6 +1671,14 @@ static int vnh_str(const char **pp) {
 static char vnh_jump[128];
 static void input_type(char ch);
 void vnhost_type(const char *t) { if (state != ST_INPUT) { fprintf(stderr, "vnhost: type: no keyboard open\n"); return; } for (; *t; t++) input_type(*t); }   /* host script `type TEXT`: keys typed on the open keyboard */
+static int m_nav_ok(void);
+void vnhost_mouse(const char *a) {    /* host script `mouse on|off|X Y`: mouse mode (as the preference) / the cursor moved there */
+	if (!strcmp(a, "on")) { prefs.mouse = 1; m_active = 1; } else if (!strcmp(a, "off")) prefs.mouse = 0;
+	else { float x, y; if (sscanf(a, "%f %f", &x, &y) == 2) { m_x = x; m_y = y; m_active = prefs.mouse; } }
+	fprintf(stderr, "vnhost: mouse %s %s at %.0f,%.0f state=%d skip=%d box_hidden=%d nav=%d\n", prefs.mouse ? "on" : "off", m_active ? "shown" : "hidden", m_x, m_y, state, skipping, box_hidden, m_nav_ok());
+	if (state == ST_INPUT) for (int k = 0; k < nkbhit; k++) if (kbhit[k].r >= 2 && kbhit[k].c < 3) fprintf(stderr, "vnhost: kbhit %d,%d rect=%d,%d %dx%d\n", kbhit[k].r, kbhit[k].c, kbhit[k].x, kbhit[k].y, kbhit[k].w, kbhit[k].h);
+	for (int k = 0; k < nmh && mh_gen == list_gen; k++) fprintf(stderr, "vnhost: mhit row %d rect=%d,%d %dx%d %s\n", mh[k].i, mh[k].x, mh[k].y, mh[k].w, mh[k].h, list.text[mh[k].i]);
+}
 void vnhost_jump(const char *nm) { snprintf(vnh_jump, sizeof vnh_jump, "%s", nm); }     /* host script `jump LABEL`: next input frame */
 void vnhost_print(const char *nm) {         /* host script `print a.b.c`: a store variable / object attribute path */
 	char b[160]; snprintf(b, sizeof b, "%s", nm); char *dot = strchr(b, '.'); if (dot) *dot = 0;
@@ -1728,12 +1891,29 @@ static void rt_subst(const char *val, char *out, int len) {
 	out[o] = 0;
 }
 
+/* a Ren'Py text tag found at run time (inside an interpolated value): {b} {i} {u} {s} {color=#rgb[a]} and their
+ * closers become the converter's markup (convert.text_clean), other tags are dropped */
+static int tag_markup(const char *t, int n, char *out, int o, int len) {
+	int cl = n > 0 && t[0] == '/'; if (cl) { t++; n--; }
+	if (n == 1 && strchr("bius", t[0])) { if (o < len - 2) { out[o++] = MK; out[o++] = cl ? (char)toupper((unsigned char)t[0]) : t[0]; } return o; }
+	if (n >= 5 && !strncmp(t, "color", 5)) {
+		if (cl) { if (o < len - 2) { out[o++] = MK; out[o++] = 'C'; } return o; }
+		const char *h = t + 6; int hn = n - 6; char hx[9];
+		if (n < 7 || t[5] != '=' || *h != '#') return o;
+		h++; hn--;
+		if (hn == 3 || hn == 4) { for (int i = 0; i < 4; i++) hx[2 * i] = hx[2 * i + 1] = i < hn ? h[i] : 'f'; }
+		else if (hn == 6 || hn == 8) { for (int i = 0; i < 8; i++) hx[i] = i < hn ? h[i] : 'f'; }
+		else return o;
+		if (o < len - 12) { out[o++] = MK; out[o++] = 'c'; memcpy(out + o, hx, 8); o += 8; out[o++] = ';'; }
+	}
+	return o;
+}
 /* text with \x01<var>\x02 interpolations expanded */
 static void expand(const char *src, char *out, int len) {
 	int o = 0;
 	while (*src && o < len - 1) {
 		if (*src == 1) {
-			int sub = src[1] == 's', isx = src[1] == 'e' || sub, v = atoi(src + 1 + isx);     /* \x01<var>\x02, \x01e<expression>\x02, \x01s<expression>\x02 (substituted) */
+			int sub = src[1] == 's', quote = src[1] == 'q', isx = src[1] == 'e' || sub, v = atoi(src + 1 + (isx || quote));   /* \x01q<var>\x02: [var!q], tags shown raw */     /* \x01<var>\x02, \x01e<expression>\x02, \x01s<expression>\x02 (substituted) */
 			while (*src && *src != 2) src++;
 			if (*src) src++;
 			char num[160]; const char *val = num;
@@ -1744,9 +1924,13 @@ static void expand(const char *src, char *out, int len) {
 			else snprintf(num, sizeof num, "%d", v >= 0 && v < nvar ? vars[v] : 0);
 			static char sb[1024];
 			if (sub && strchr(val, '[')) { rt_subst(val, sb, sizeof sb); val = sb; }
-			while (*val && o < len - 1) {       /* text tags inside a value ({w=0.5}, {b}): dropped; {{ is a brace */
+			while (*val && o < len - 1) {       /* text tags inside a value: style tags -> markup, the rest ({w=0.5}) dropped; {{ is a brace */
+				if (quote) { out[o++] = *val++; continue; }
 				if (val[0] == '{' && val[1] == '{') { out[o++] = '{'; val += 2; continue; }
-				if (val[0] == '{') { const char *q = strchr(val, '}'); if (q) { val = q + 1; continue; } }
+				if (val[0] == '{') { const char *q = strchr(val, '}'); if (q) {
+					if (!strncmp(val, "{image=", 7)) { if (o < len - 5) o += inline_img_utf8(val, q, out + o); }   /* {image=NAME}: its picture */
+					else o = tag_markup(val + 1, (int)(q - val - 1), out, o, len);                             /* style tags -> markup */
+					val = q + 1; continue; } }
 				out[o++] = *val++;
 			}
 		} else out[o++] = *src++;
@@ -1757,9 +1941,13 @@ static const char *xs(int sid) { static char b[4][256]; static int k; k = (k + 1
 
 static void build_menu(int at);
 static void scr_end_transient(void);
-static void set_state(int s) { if (s == ST_RUN && state != ST_RUN && state != ST_TITLE) scr_end_transient();     /* an interaction ended: transient screens go */
-	state = s; state_since = now_ms(); if (s == ST_MENU && code[interact_pc] == OP_MENU) build_menu(interact_pc); }
+static void set_state(int s) { if (s == ST_RUN && state != ST_RUN && state != ST_TITLE) { scr_end_transient(); say_keep = 0; }    /* an interaction ended: transient screens (and a kept say box) go */
+	state = s; state_since = now_ms(); if (s == ST_MENU && code[interact_pc] == OP_MENU) build_menu(interact_pc);
+	if ((debug_flags & 0x80000) && (s == ST_SAY || s == ST_MENU || s == ST_PAUSE || s == ST_TRANS || s == ST_SCREEN || s == ST_INPUT || s == ST_MOVIE || s == ST_TITLE || s == ST_END))
+		lr_printf("step", "st=%d pc=%d n=%d", s, interact_pc, s == ST_MENU ? list.n : 0); }   /* debug: every interaction start (step-synced parity rig maps pc -> file:line) */
 static void interaction(void) { memcpy(prev, shown, sizeof shown); nprev = nshown; }
+/* debug 0x80000: past a {w}/{p} hold the say goes on in the same state, where Ren'Py starts a new interaction */
+static void step_note(void) { if (debug_flags & 0x80000) lr_printf("step", "st=%d pc=%d n=0", ST_SAY, interact_pc); }
 static void file_path(int f, char *out, int n) { data_path(str[files[f].path], out, n); }
 
 /* ---- audio glue */
@@ -1826,10 +2014,10 @@ static const char *say_seg, *say_hold, *say_hold_seen; static unsigned say_hold_
 static const char *say_lim(void) {
 	say_hold = NULL;
 	if (skipping) return say_buf + strlen(say_buf);
-	int cps = say_cps_over ? say_cps_over : prefs.cps, mult = 100;
+	int cps = say_cps_over ? say_cps_over : text_cps(), mult = 100;
 	for (const char *q = say_buf; q < say_seg && *q;) {
 		if (*q != MK) { q++; continue; }
-		if (q[1] == 'p') cps = atoi(q + 2); else if (q[1] == 'q') mult = atoi(q + 2); else if (q[1] == 'P') { cps = prefs.cps; mult = 100; }
+		if (q[1] == 'p') cps = atoi(q + 2); else if (q[1] == 'q') mult = atoi(q + 2); else if (q[1] == 'P') { cps = text_cps(); mult = 100; }
 		q = mk_step(q, NULL);
 	}
 	unsigned long long budget = (unsigned long long)(now_ms() - say_start) * 1000;
@@ -1868,10 +2056,10 @@ static void say_paginate(void) {
 	}
 	int pages = (nlines + box_page_lines - 1) / box_page_lines; say_ps = pages > 1 ? (nlines + pages - 1) / pages : box_page_lines;
 }
-static int scr_find(int id); static void scr_show(int id, int call, const int *pv, int np); static int scr_show_transient;
+static void scr_input_cancelled(int obj); static int scr_find(int id); static void scr_show(int id, int call, const int *pv, int np); static int scr_show_transient;
 static int say_scr(int c) { return c >= 0 && c < ncscr && cscr[c][0] >= 0 ? cscr[c][0] : -1; }
 static void start_say(int c, int text) {
-	say_char = c; say_text = text; say_page = 0; say_start = now_ms();
+	say_char = c; say_text = text; say_page = 0; say_start = now_ms(); say_keep = 0;
 	expand(str[text], say_buf, sizeof say_buf);
 	{ SayCol k = say_col(c, 0); int nv = c >= 0 && c < nchar && chars[c].nvl; say_font_cur = k.font; nlines = wrap(nv ? FD : k.font, say_buf, nv ? SCR_W - 48 : k.w, ls, le); }
 	say_paginate();
@@ -1884,8 +2072,10 @@ static void start_say(int c, int text) {
 		gc_lock++;
 		int l = h_new(VT_LIST, -1, nvl_n);
 		for (int i = 0; i < nvl_n; i++) {
-			int e = h_new(VT_LIST, -1, 2), w = nvl_c[i] >= 0 && nvl_c[i] < nchar ? chars[nvl_c[i]].name : -1;
-			h_push(e, w >= 0 ? w : 0, w >= 0 ? VT_STR : VT_NONE); h_push(e, nvl_t[i], VT_STR); h_push(l, e, VT_LIST);
+			int ok = nvl_c[i] >= 0 && nvl_c[i] < nchar, e = h_new(VT_LIST, -1, 3), w = ok ? chars[nvl_c[i]].name : -1;
+			unsigned wc = ok ? chars[nvl_c[i]].color : 0xFFFFFFFFu;      /* [who, what, who colour (None = the style's)] */
+			h_push(e, w >= 0 ? w : 0, w >= 0 ? VT_STR : VT_NONE); h_push(e, nvl_t[i], VT_STR);
+			h_push(e, (int)wc, wc != 0xFFFFFFFFu ? VT_INT : VT_NONE); h_push(l, e, VT_LIST);
 		}
 		vars[nvl_dvar] = l; var_str[nvl_dvar] = VT_LIST; gc_lock--;
 		scr_show_transient = 1; scr_show(nvl_scr, 0, NULL, 0);
@@ -1990,6 +2180,15 @@ static void input_done(void) {
 	lr_printf("input", "%s", in_buf);
 	pc = interact_pc + 6; set_state(ST_RUN);
 }
+static void input_cancel(void) {   /* screen field, Circle on an empty field: the keyboard closes without submitting (as clicking away in Ren'Py) */
+	int obj = in_obj; in_focus = in_focus_f = 0; in_scr = 0;
+	tmp_root[ntmp] = obj; tmp_rootf[ntmp++] = VT_OBJ;
+	input_set_text(obj); set_state(in_back);
+	scr_input_cancelled(obj);
+	if (ntmp) ntmp--;
+	scr_flush_deferred();
+	lr_printf("input", "(cancelled)");
+}
 static void input_type(char ch) { if (in_len < in_max && in_ok_char(ch)) { in_buf[in_len++] = ch; in_buf[in_len] = 0; input_edited(); } }
 static void input_del(void) { if (in_len) { in_buf[--in_len] = 0; input_edited(); } }
 static void input_key(void) {
@@ -2004,6 +2203,7 @@ static int s_focus_rect(float *y, float *h);
  * edit, like Ren'Py): the keyboard is a panel at the bottom or top, away from the field; when it must cover the
  * field it shows the text in its own top row. renpy.input keeps the full panel with its prompt. */
 static void draw_input(void) {
+	nkbhit = 0;
 	int cw = (int)text_w(&fonts[FU], "W", NULL) + 12, ch = fonts[FU].lineh + 4;
 	if (cw < 26) cw = 26;
 	if (ch < (in_scr ? 16 : 18)) ch = in_scr ? 16 : 18;
@@ -2041,10 +2241,12 @@ static void draw_input(void) {
 		float x = x0 + col * cw, y = y0 + r * (ch + 2);
 		int on = r < KB_ROWS ? in_ok_char(KB[r][col]) : col != 0 || in_ok_char(' ');
 		fill_rect(x + 1, y, w - 2, ch, sel ? 0xFF4080E0 : on ? 0xFF404040 : 0xFF282828);
-		char t[8]; if (r < KB_ROWS) { t[0] = KB[r][col]; t[1] = 0; } else snprintf(t, sizeof t, "%s", col == 0 ? "Space" : col == 4 ? "Del" : "OK");
+		if (nkbhit < 96) { kbhit[nkbhit].x = (short)x; kbhit[nkbhit].y = (short)y; kbhit[nkbhit].w = (short)w; kbhit[nkbhit].h = (short)(ch + 2); kbhit[nkbhit].r = (signed char)r; kbhit[nkbhit].c = (signed char)col; nkbhit++; }
+		char t[8]; if (r < KB_ROWS) { t[0] = KB[r][col]; t[1] = 0; } else snprintf(t, sizeof t, "%s", col == 0 ? "Space" : col == 4 ? "Del" : "Enter");
 		draw_text(FU, x + (w - text_w(&fonts[FU], t, NULL)) / 2, y + (ch - fonts[FU].lineh) / 2, t, NULL, on ? 0xFFFFFFFF : 0xFF707070, 0);
 	}
-	draw_text(FU, x0, y0 + (KB_ROWS + 1) * (ch + 2) + 2, "X type  O del  /\\ space  START done", NULL, 0xFFB0B0B0, 0);
+	draw_text(FU, x0, y0 + (KB_ROWS + 1) * (ch + 2) + 2, in_scr ? (in_len ? "X type  O del  /\\ space  START confirm" : "X type  O cancel  /\\ space  START confirm")
+	          : "X type  O del  /\\ space  START confirm", NULL, 0xFFB0B0B0, 0);
 }
 
 /* OP_SHOW with a new ATL program: the image's current state becomes the program's starting point */
@@ -2052,8 +2254,14 @@ static void atl_inherit(int tag, int place, int layer) {
 	AtlBase *b = atl_base_of(tag, layer);
 	int i = find_shown(shown, nshown, tag, layer);
 	if (place >= -1) return;                          /* a static place / no transform: kept as before */
-	if (i < 0) { if (b) b->valid = 0; return; }       /* newly shown: Ren'Py's defaults */
 	AtlBase nb; memset(&nb, 0, sizeof nb); nb.tag = tag; nb.layer = layer; nb.valid = 1;
+	if (i < 0) {      /* newly shown with a transform: Ren'Py applies no default transform to it (scenelists.add), so what
+	                     the program doesn't set is 0 (the image's top-left at the top-left), zoom/alpha 1 */
+		nb.v[AP_ZOOM] = nb.v[AP_XZOOM] = nb.v[AP_YZOOM] = nb.v[AP_ALPHA] = 1.f;
+		if (!b) for (int k = 0; k < MAXSHOW; k++) if (!atl_base[k].valid) { b = &atl_base[k]; break; }
+		if (b) *b = nb;
+		return;
+	}
 	Shown *s = &shown[i];
 	if (s->place < -1) {
 		AtlState as; atl_base_cur = b; atl_eval(-2 - s->place, s->t0, 0, 0, &as);
@@ -2154,7 +2362,7 @@ static void run(void) {
 			if (script_fmt < 4 && (expr_str == 2 || expr_str == 3)) vars[c[1]] = h_copy(expr_id, expr_str);   /* format 3: lists are copied on assignment */
 			else vars[c[1]] = expr_id;
 			var_str[c[1]] = expr_str; if (is_pers && is_pers[c[1]]) pers_dirty = 1; } pc += 3; break;
-		case OP_NVLCLEAR: nvl_n = 0; pc += 1; break;
+		case OP_NVLCLEAR: nvl_n = 0; if (nvl_dvar >= 0 && nvl_dvar < nvar) { vars[nvl_dvar] = h_new(VT_LIST, -1, 0); var_str[nvl_dvar] = VT_LIST; } pc += 1; break;   /* (an NVL menu right after shows no old lines) */
 		case OP_EVAL: eval(c[1]); pc += 2; break;                  /* a call statement: obj.method(...), f(...) */
 		case OP_SETL: eval(c[2]); if (fr_base + c[1] < FR_MAX) { fr_v[fr_base + c[1]] = expr_id; fr_f[fr_base + c[1]] = (unsigned char)expr_str; } pc += 3; break;
 		case OP_SCALL:
@@ -2163,6 +2371,8 @@ static void run(void) {
 			if (vm_target >= 0) { pc = vm_target; vm_target = -1; } else pc += 2;
 			break;
 		case OP_FRCLR: vm_frames_clear(); s_leave_call(); pc += 1; break;     /* renpy.jump / call from Python: the interaction ends (called screens go away) */
+		case OP_SAYNW:                /* Ren'Py: the say screen is shown without waiting; the next interaction keeps it */
+			say_char = c[1]; say_text = c[2]; say_page = 0; say_start = 0; say_keep = 1; pc += 3; break;
 		case OP_PRET:                /* end of a game function / method: back to call_sub() or the VM-level caller */
 			if (nvf && sub_depth == vfr[nvf - 1].sd) { nvf--; fr_top = fr_base; fr_base = vfr[nvf].base; pc = vfr[nvf].ret_pc; break; }
 			if (sub_depth) { if (c[1] >= 0) { eval(c[1]); sub_rv = expr_id; sub_rf = expr_str; } else { sub_rv = 0; sub_rf = 0; } sub_done = 1; return; }
@@ -2251,6 +2461,7 @@ static void preload_tick(void) {
 #define SAVE_VERSION 5        /* 5: object table before the variables (pyobj.c); 4 still loads */
 typedef struct { char magic[4]; unsigned script_bytes; int pc, sp, stack[64], nshown; Shown shown[MAXSHOW]; MusicReq music; int nvar; char where[48]; unsigned when; } SaveHdr3;
 typedef struct { char magic[4]; unsigned version, when, script_bytes, fp; int off, op; char where[96]; } SaveHdr;
+static char scr_rs_name[16][48]; static int scr_rs_layer[16], scr_rs_n;     /* SCR1 of the save being loaded */
 enum { SV_EMPTY, SV_OK, SV_OLDER, SV_GONE, SV_OLDFMT, SV_BAD };
 static char save_dir[300];       /* <game>/saves: saves and preferences */
 static void save_path(int slot, char *out, int n) { snprintf(out, n, "%s/save%d.bin", save_dir, slot); }
@@ -2360,7 +2571,7 @@ static void put_graph(Buf *o) {          /* after gx_add() of the roots */
 	}
 }
 static struct { unsigned char *b; int n, slot; char path[320], tmp[320]; } pend_save;   /* a save refused for low memory */
-static char notice_txt[48]; static unsigned notice_until;
+static char notice_txt[160]; static unsigned notice_until;
 static void notice(const char *t) { snprintf(notice_txt, sizeof notice_txt, "%s", t); notice_until = now_ms() + 2500; }
 static int save_game(int slot) {
 	Buf o = { 0 };
@@ -2423,6 +2634,9 @@ static int save_game(int slot) {
 	}
 	bput_i(&o, line_voice_n);
 	for (int k = 0; k < line_voice_n; k++) bput_s(&o, line_voice[k] >= 0 && line_voice[k] < nfile ? str[files[line_voice[k]].path] : "");
+	/* SCR1 (optional trailer): the screens shown with `show screen` (Ren'Py saves them; a chat over the story) */
+	{ const char *sn[16]; int sl[16], ns = scr_saved_list(sn, sl, 16);
+	  bput(&o, "SCR1", 4); bput_i(&o, ns); for (int k = 0; k < ns; k++) { bput_s(&o, sn[k]); bput_i(&o, sl[k]); } }
 	char p[320], pt[320]; save_path(slot, p, sizeof p); snprintf(pt, sizeof pt, "%s.tmp", p);
 	int ok = !o.err && card_write_file(pt, p, o.b, o.n, CARD_WRITE_CAP, "save");
 	if (!ok && !o.err && card_refused) {           /* low memory / sleep: kept in RAM, written when memory is back */
@@ -2662,6 +2876,10 @@ static int load_game(int slot, int older) {
 			for (int k = 0; k < nc && !r.bad; k++) { const char *pth = rd_s(&r); int fi = pth[0] ? file_by_path(pth) : -1; if (k < VN_CLIPS) aud_loop[k] = fi; if (pth[0] && fi < 0) miss++; }
 			int nvo = rd_i(&r);
 			for (int k = 0; k < nvo && !r.bad; k++) { int fi = file_by_path(rd_s(&r)); if (fi >= 0 && aud_vn < 16) aud_voice[aud_vn++] = fi; }
+			if (!r.bad && r.p + 4 <= r.e && !memcmp(r.p, "SCR1", 4)) {
+				r.p += 4; int ns = rd_i(&r);
+				for (int k = 0; k < ns && !r.bad; k++) { const char *nm = rd_s(&r); int ly = rd_i(&r); if (k < 16 && !r.bad) { snprintf(scr_rs_name[k], sizeof scr_rs_name[k], "%s", nm); scr_rs_layer[k] = ly; scr_rs_n = k + 1; } }
+			}
 		}
 		free(sx_tab); sx_tab = NULL;
 		if (r.bad) lr_printf("warn", "save %d: truncated", slot);
@@ -2669,7 +2887,10 @@ static int load_game(int slot, int older) {
 	free(b);
 	vm_frames_clear(); in_focus = in_focus_f = 0; pc = newpc; sp = nsp; memcpy(stack, nstack, sizeof stack); nshown = nsh; memcpy(shown, nshw, sizeof shown); memset(atl_base, 0, sizeof atl_base);
 	for (int i = 0; i < nshown && i < MAXSHOW; i++) shown[i].t0 = now_ms();     /* animations restart */
-	nprev = 0; pend_music.valid = 0; voice_n = 0; box_hidden = 0; cut_file = -1; nvl_n = 0; scr_reset(); say_char = say_text = -1;
+	nprev = 0; pend_music.valid = 0; voice_n = 0; box_hidden = 0; cut_file = -1; nvl_n = 0; scr_reset(); say_char = say_text = -1; say_keep = 0;
+	for (int k = 0; k < scr_rs_n; k++) scr_restore(scr_rs_name[k], scr_rs_layer[k]);
+	if (scr_rs_n) lr_printf("load", "screens restored: %d", scr_rs_n);
+	scr_rs_n = 0;
 	vn_stream_request(VN_VOICE, VN_STOP, NULL, 0, 0, 0, 0);
 	if (mus.valid && mus.kind != VN_STOP && mus.n) { mus.kind = VN_PLAY; mus.fi = 300; mus.fo = 300; music_do(&mus); }
 	else music_request(VN_STOP, NULL, 0, 0, 300, 0);
@@ -2693,18 +2914,36 @@ static int load_game(int slot, int older) {
 static void prefs_load(void) {
 	char p[320]; int l; snprintf(p, sizeof p, "%s/prefs.bin", save_dir);
 	unsigned char *b = slurp(p, &l);
-	if (b && l == sizeof(Prefs) && !memcmp(b, "RVP2", 4)) memcpy(&prefs, b, sizeof prefs);
+	if (b && l >= PREFS_V2_SIZE && l <= (int)sizeof(Prefs) && !memcmp(b, "RVP2", 4)) { prefs.cdef = prefs.mdef = 0; memcpy(&prefs, b, l); }
 	free(b);
+	if (prefs.mdef != 1) { prefs.mouse = 1; prefs.mdef = 1; }      /* (mouse mode on by default) */
+	if (prefs.cdef != 1) { if (prefs.cps == 60) prefs.cps = -1; prefs.cdef = 1; }  /* the old fixed 60 cps default -> the game's own speed */
+	prefs.mouse = prefs.mouse ? 1 : 0; if (prefs.mspeed < 1 || prefs.mspeed > 5) prefs.mspeed = 3;
 	apply_volumes();
 }
-static int prefs_dirty;
+static int prefs_dirty; static unsigned prefs_after;   /* prefs_after: a deferred prefs write waits until then */
+/* the mouse state for the PSPURP HOME menu's "Mouse cursor" item: <dev>/PSP/PSPURP/renpy-mouse.txt ("on" / "off"),
+ * written at start (when it differs) and after every change; the menu toggles it with the Select+R chord */
+static int mfile_dirty; static unsigned mfile_after;
+static void mouse_file_sync(void) {
+	const char *c = strchr(save_dir, ':'); mfile_dirty = 0;
+	if (!c || c - save_dir > 8) return;                   /* (host build: no device) */
+	char p[64]; snprintf(p, sizeof p, "%.*s/PSP/PSPURP/renpy-mouse.txt", (int)(c - save_dir + 1), save_dir);
+	const char *want = prefs.mouse ? "on\n" : "off\n"; int l, n = (int)strlen(want);
+	unsigned char *b = slurp(p, &l); int same = b && l == n && !memcmp(b, want, n); free(b);
+	if (!same) mfile_dirty = !card_write_file(NULL, p, want, n, 16, "mouse-state") && card_refused;
+}
+static void mouse_changed(unsigned delay) {      /* prefs.mouse changed: the state file (and with a delay, prefs) follow */
+	mfile_dirty = 1; mfile_after = now_ms() + delay;
+	if (delay) { prefs_dirty = 1; prefs_after = mfile_after; }
+}
 static void prefs_save(void) {
 	char p[320]; snprintf(p, sizeof p, "%s/prefs.bin", save_dir);
 	prefs_dirty = !card_write_file(NULL, p, &prefs, sizeof prefs, sizeof prefs, "prefs") && card_refused;
 }
 /* writes held back by the critical memory floor (or a sleep), retried from the main loop once memory is back */
 static void deferred_writes(void) {
-	if (!pend_save.b && !prefs_dirty) return;
+	if (!pend_save.b && !prefs_dirty && !mfile_dirty) return;
 	static unsigned tried; unsigned t = now_ms();
 	if (t - tried < 1000 || mem_low() || lr_suspended()) return;
 	tried = t;
@@ -2716,14 +2955,15 @@ static void deferred_writes(void) {
 			free(pend_save.b); pend_save.b = NULL;
 		}
 	}
-	if (prefs_dirty) prefs_save();
+	if (prefs_dirty && (int)(t - prefs_after) >= 0) prefs_save();
+	if (mfile_dirty && (int)(t - mfile_after) >= 0) mouse_file_sync();
 }
 static void list_add(const char *t, int v) { if (list.n < 16) { snprintf(list.buf[list.n], LISTBUF, "%s", t); list.text[list.n] = list.buf[list.n]; list.val[list.n] = v; list.n++; } }
-static void list_reset(int top) { list.n = 0; list.sel = 0; list.top = top; }
+static void list_reset(int top) { list.n = 0; list.sel = 0; list.top = top; list_gen++; }
 
 static void open_title_now(void);
 static void boot_run(int phase, int at) {
-	boot_phase = phase; vm_frames_clear(); sp = 0; pc = at; nshown = nprev = 0; say_char = say_text = -1;
+	boot_phase = phase; vm_frames_clear(); sp = 0; pc = at; nshown = nprev = 0; say_char = say_text = -1; say_keep = 0;
 	lr_printf("note", "boot: %s", phase == 1 ? "splashscreen" : "before_main_menu");
 	set_state(ST_RUN);
 }
@@ -2731,13 +2971,13 @@ static void boot_next(void) {         /* a special label returned */
 	if (boot_phase == 1 && boot_bmm_pc >= 0) { boot_run(2, boot_bmm_pc); return; }
 	boot_phase = 0; scr_reset(); open_title_now();
 }
+static void title_list(void) { list_reset(110); list_add("Start", 1); list_add("Load", 2); list_add("Preferences", 3); list_add("Quit", 4); }
 static void open_title(void) {
 	if (boot_bmm_pc >= 0 && !boot_phase) { boot_run(2, boot_bmm_pc); return; }
 	boot_phase = 0; open_title_now();
 }
 static void open_title_now(void) {
-	list_reset(110);
-	list_add("Start", 1); list_add("Load", 2); list_add("Preferences", 3); list_add("Quit", 4);
+	title_list();
 	nshown = 0; nprev = 0; pend_music.valid = 0; cut_file = -1; line_voice_n = 0;
 	for (int k = 0; k < VN_CLIPS; k++) { vn_clip_stop(k); clip_queue[k] = -1; clip_loopf[k] = -1; }
 	vn_stream_request(VN_VOICE, VN_STOP, NULL, 0, 0, 0, 0);
@@ -2788,27 +3028,35 @@ static void slot_question(int slot, int st) {
 static void prefs_fill(void) {
 	int sel = list.sel; char t[96];
 	list.n = 0;
-	int ci = 0; for (int i = 0; i < 4; i++) if (cps_steps[i] == prefs.cps) ci = i;
-	snprintf(t, sizeof t, "Text speed:  < %s >", cps_names[ci]); list_add(t, 1);
+	int ci = 0; for (int i = 0; i < NCPS; i++) if (cps_steps[i] == prefs.cps) ci = i;
+	if (ci) snprintf(t, sizeof t, "Text speed:  < %s >", cps_names[ci]);
+	else if (text_cps()) snprintf(t, sizeof t, "Text speed:  < Game default (%d) >", text_cps());
+	else snprintf(t, sizeof t, "Text speed:  < Game default (Instant) >");
+	list_add(t, 1);
 	snprintf(t, sizeof t, "Auto-forward:  < %s >", afm_names[prefs.afm & 3]); list_add(t, 2);
 	snprintf(t, sizeof t, "Music volume:  < %d%% >", prefs.music); list_add(t, 3);
 	snprintf(t, sizeof t, "Sound volume:  < %d%% >", prefs.sfx); list_add(t, 4);
 	snprintf(t, sizeof t, "Voice volume:  < %d%% >", prefs.voice); list_add(t, 5);
 	if (nfvar) { static const char *const tsn[3] = { "Small", "Normal", "Large" }; snprintf(t, sizeof t, "Text size:  < %s >", tsn[prefs.textsize % 3]); list_add(t, 7); }
+	snprintf(t, sizeof t, "Mouse cursor (stick):  < %s >", prefs.mouse ? "On" : "Off"); list_add(t, 8);
+	if (prefs.mouse) { snprintf(t, sizeof t, "Cursor speed:  < %d >", prefs.mspeed); list_add(t, 9); }
 	list_add("Back", 0);
 	list.sel = sel;
 }
 static void open_prefs(int back) { back_state = back; list_reset(40); prefs_fill(); set_state(ST_PREFS); }
 static void prefs_change(int v, int d) {
 	int *vol = v == 3 ? &prefs.music : v == 4 ? &prefs.sfx : v == 5 ? &prefs.voice : NULL;
-	if (v == 1) { int ci = 0; for (int i = 0; i < 4; i++) if (cps_steps[i] == prefs.cps) ci = i; ci = (ci + 4 - d) % 4; prefs.cps = cps_steps[ci]; }
+	if (v == 1) { int ci = 0; for (int i = 0; i < NCPS; i++) if (cps_steps[i] == prefs.cps) ci = i; ci = (ci + NCPS - d) % NCPS; prefs.cps = cps_steps[ci]; }
 	else if (v == 2) prefs.afm = (prefs.afm + 4 + d) % 4;
 	else if (vol) { *vol += d * 10; if (*vol < 0) *vol = 0; if (*vol > 100) *vol = 100; }
 	else if (v == 7) { prefs.textsize = (prefs.textsize + 3 + d) % 3; apply_text_size(); }
+	else if (v == 8) { prefs.mouse = !prefs.mouse; m_active = prefs.mouse; m_warp = prefs.mouse; mouse_changed(0); }
+	else if (v == 9) prefs.mspeed = 1 + (prefs.mspeed - 1 + 5 + d) % 5;
 	apply_volumes(); prefs_fill();
 }
 static void go_back(void) {
-	if (back_state == ST_TITLE) open_title();
+	if (back_state == ST_TITLE && state == ST_PREFS && scr_title_on) { title_list(); set_state(ST_TITLE); }  /* over the game's own main menu: it stays as it was */
+	else if (back_state == ST_TITLE) open_title();
 	else if (back_state == ST_SYS) { int b = state; (void)b; state = back_state; open_sys(); }
 	else set_state(back_state);
 }
@@ -3023,13 +3271,19 @@ static void draw_text_fit(int fi, float x, float y, const char *t, int maxw, uns
 }
 /* lists: title / system menu / slots / preferences. With the game's GUI: text buttons in its menu font and
  * idle/hover colours at gui.navigation_xpos (the template's navigation column); else boxed buttons. */
+static int keep_first, list_scrolls;   /* mouse: the rows stay put while hovered (centring on the hovered row would move it away); the list has more rows than fit */
 static void draw_list(void) {
 	int themed = skin.layout || skin.ch_idle >= 0;
 	int ih = LH(FU) + (themed ? 4 : 6), gap = themed ? 2 : 3, n = list.n;
 	int top = list.top >= 0 ? list.top : 4;
 	int rows = (SCR_H - 4 - top) / (ih + gap); if (rows < 1) rows = 1;
 	int first = 0;
-	if (n > rows) { first = list.sel - rows / 2; if (first < 0) first = 0; if (first > n - rows) first = n - rows; }
+	if (n > rows) {
+		if (m_on() && mh_gen == list_gen) { first = keep_first; if (list.sel < first) first = list.sel; if (list.sel >= first + rows) first = list.sel - rows + 1; }
+		else first = list.sel - rows / 2;
+		if (first < 0) first = 0; if (first > n - rows) first = n - rows;
+	}
+	keep_first = first; list_scrolls = n > rows;
 	int shown_n = n < rows ? n : rows, y = top;
 	list_trunc = 0;
 	if (themed && list.top >= 100) {                   /* title: centred vertically like the template's navigation */
@@ -3043,9 +3297,11 @@ static void draw_list(void) {
 			if (list.top < 100) nx = 24;                   /* game menus: a left column under the heading */
 			int sel = i == list.sel; unsigned c = sel ? skin.hover_col | 0xFF000000 : skin.idle_col | 0xFF000000;
 			if (sel) { fill_rect(nx - 6, y - 1, w + 12, ih, 0x60000000); focus_ring(nx - 6, y - 1, w + 12, ih); }
+			mhit_add(nx - 6, y - 1, (w > SCR_W - nx - 8 ? SCR_W - nx - 8 : w) + 12, ih + gap, i);
 			draw_text_fit(FU, nx, y + 1, t, SCR_W - nx - 8, c);
 		} else {
 			if (i == list.sel) fill_rect(x - 2, y - 2, bw + 4, ih + 4, 0xFFFFFFFF);    /* focus ring */
+			mhit_add(x, y - gap / 2, bw, ih + gap, i);
 			fill_rect(x, y, bw, ih, i == list.sel ? 0xF0B07838 : 0xD0201010);
 			int tw = w > bw - 20 ? bw - 20 : w;
 			draw_text_fit(FU, (SCR_W - tw) / 2, y + 3, t, bw - 20, i == list.sel ? 0xFFFFFFFF : 0xFFD0D0D0);
@@ -3167,6 +3423,7 @@ static void draw_choices(int caption) {
 	list_trunc = 0;
 	for (int i = first; i < last; i++) {
 		int sel = i == list.sel;
+		mhit_add(rx, y, rw, hgt[i] + gap, i);
 		unsigned tc = themed ? (sel ? skin.ch_hover_col : skin.ch_idle_col) | 0xFF000000 : sel ? 0xFFFFFFFF : 0xFFD8D0D0;
 		if (themed) {
 			draw_frame(sel && skin.ch_hover >= 0 ? skin.ch_hover : skin.ch_idle, rx, y, rw, hgt[i], skin.chb, 0xFFFFFFFF);
@@ -3192,7 +3449,7 @@ static void draw_choices(int caption) {
 }
 static void draw_history(void) {
 	fill_rect(0, 0, SCR_W, SCR_H, 0xE0100808);
-	draw_text(1, 12, 4, "History  (Up/Down scroll, Circle back)", NULL, 0xFFFFFFFF, 1);
+	draw_text(1, 12, 4, "History  (Up/Down scroll, Circle / Square back)", NULL, 0xFFFFFFFF, 1);
 	int y = SCR_H - 8, lh = fonts[0].size + 4;
 	for (int k = hist_scroll; k < nhist && y > 26; k++) {
 		int e = (hist_head - 1 - k + HIST * 2) % HIST;
@@ -3209,8 +3466,23 @@ static void draw_history(void) {
 	}
 }
 
+/* the mouse cursor: a classic arrow, drawn 1:1 at whole pixels (B outline, W fill) */
+static void draw_cursor(void) {
+	static const char *const art[17] = {
+		"B", "BB", "BWB", "BWWB", "BWWWB", "BWWWWB", "BWWWWWB", "BWWWWWWB", "BWWWWWWWB", "BWWWWWWWWB",
+		"BWWWWWBBBBB", "BWWBWWB", "BWB BWWB", "BB  BWWB", "B    BWWB", "     BWWB", "      BB" };
+	static unsigned px[16 * 17] __attribute__((aligned(16))); static int made;
+	if (!made) {
+		for (int y = 0; y < 17; y++) for (int x = 0; x < 16; x++) {
+			char c = x < (int)strlen(art[y]) ? art[y][x] : ' ';
+			px[y * 16 + x] = c == 'B' ? 0xFF000000 : c == 'W' ? 0xFFFFFFFF : 0;
+		}
+		sceKernelDcacheWritebackRange(px, sizeof px); made = 1;
+	}
+	blit(px, GU_PSM_8888, 16, 17, 16, (int)m_x, (int)m_y, 16, 17, 0xFFFFFFFF, 0);
+}
 static void render(void) {
-	frame_no++; ntxr = 0; txr_prio = 0;
+	frame_no++; ntxr = 0; txr_prio = 0; nmh = 0;
 	void *buf = pspurp_flip_next_draw(&flip);
 	sceGuStart(GU_DIRECT, gu_list);
 	gu_set_fb(pspurp_flip_vram_off(buf));
@@ -3240,6 +3512,7 @@ static void render(void) {
 				shake_x = tr_d2 * w; shake_y = tr_d3 * w;
 			}
 			{ unsigned t0 = now_us(); draw_scene(shown, nshown); fc.scene += now_us() - t0; } shake_x = shake_y = 0;
+			if (say_keep && say_text >= 0 && (state == ST_SCREEN || state == ST_PAUSE)) draw_box(say_char, say_text);   /* under the called screen */
 			txr_prio = 1; scr_draw(); txr_prio = 0;
 		}
 		move_t = 1;
@@ -3289,9 +3562,11 @@ static void render(void) {
 	if (state == ST_HISTORY) draw_history();
 	if (notice_until && (int)(notice_until - now_ms()) > 0) {   /* "Not saved - low memory" / "Saved" */
 		int w = text_w(&fonts[FU], notice_txt, NULL), h = LH(FU);
+		if (w > SCR_W - 36) w = SCR_W - 36;       /* (a long one, e.g. a link: cut with "...") */
 		fill_rect(SCR_W - w - 18, 4, w + 12, h + 6, 0xC0000000);
-		draw_text(FU, SCR_W - w - 12, 7, notice_txt, NULL, 0xFFFFFFFF, 1);
+		draw_text_fit(FU, SCR_W - w - 12, 7, notice_txt, w, 0xFFFFFFFF);
 	} else notice_until = 0;
+	if (m_on() && state != ST_MOVIE) draw_cursor();
 	{ unsigned t0 = now_us(); sceGuFinish(); sceGuSync(0, 0); fc.sync += now_us() - t0; }
 	pspurp_flip_present(&flip, buf);
 	movie_sync();
@@ -3304,11 +3579,115 @@ static void render(void) {
 
 /* ------------------------------------------------------------------------------------------------ input */
 static unsigned pad_now, pad_prev, rep_t; static int pad_ly = 128;
-static int pressed(unsigned b) { return (pad_now & b) && !(pad_prev & b); }
+static unsigned m_eat;        /* mouse: buttons pressed() ignores this frame (a click on nothing, a click a button took) */
+static int pressed(unsigned b) { return (pad_now & b & ~m_eat) && !(pad_prev & b); }
+/* mouse mode: the stick moves the cursor. A worn stick rests off centre and jitters, so the rest position is
+ * measured (calibrated on the first frames with the mode on, then a slow low-pass while the stick sits in the dead
+ * zone, and re-centred after 4 s held steady just outside it) and subtracted; the dead zone follows the measured rest
+ * noise (clamped 14..44). The input is low-passed (50 ms) against jitter; a cubic response gives 1-2 px moves at a
+ * small tilt and the full speed at full tilt (faster after a moment there); over a button (list row, screen focus
+ * box) the cursor slows (sticky targets). L / R move the focus like without the cursor
+ * (and hide it). Pushing on past the top / bottom edge scrolls (pad_ly). */
+static int m_target(void);                  /* screen.c: the cursor is over a button */
+static float m_cx, m_cy, m_noise = 4;       /* the stick's rest position (from 128) and its mean distance from it */
+static int m_cal;                           /* frames left of the initial calibration (0: done) */
+static int m_wheel;                         /* mouse wheel notch this frame (d-pad Up -1 / Down +1, repeats) */
+/* mouse mode: does the d-pad move a focus now (the keyboard, a built-in list, screens that take focus input; set by
+ * screen.c's scr_input)? Then a d-pad / L press hides the cursor (as Ren'Py hides the mouse on keyboard use) and the
+ * cursor follows the focus (m_focus_pos) until the stick moves again; else Up / Down are the mouse wheel */
+static int s_dpad_nav;
+static int m_focus_pos(float *x, float *y);
+static int m_nav_ok(void) {
+	if (state == ST_INPUT) return 1;
+	if ((state == ST_MENU || state == ST_TITLE || state == ST_SYS || state == ST_SLOTS || state == ST_PREFS) && list.n) return 1;
+	return s_dpad_nav;
+}
+
+static void mouse_update(const SceCtrlData *pad) {
+	static int was_on; static unsigned t_last, steady_t, rep_t0, rep_last; static float hold, sx, sy, px, py, ax, ay;
+	if (!prefs.mouse) { m_active = 0; was_on = 0; return; }
+	/* real frame time, capped at 0.1 s (a slow screen, e.g. a long chat log at <10 fps, must not slow the cursor;
+	 * the cap only guards against a jump after a pause/suspend) */
+	unsigned t = now_ms(); float dt = !t_last ? 1 / 60.f : t - t_last < 100 ? (t - t_last) / 1000.f : 0.1f; t_last = t;
+	m_wheel = 0;
+	float rx = (int)pad->Lx - 128, ry = (int)pad->Ly - 128;
+	if (!was_on) { was_on = 1; m_cal = 20; ax = ay = 0; sx = sy = 0; }
+	if (m_cal) {             /* the first 20 frames: the thumb is usually off the stick; a reading far off is a push */
+		if (fabsf(rx) < 48 && fabsf(ry) < 48) { ax += rx; ay += ry; if (!--m_cal) { m_cx = ax / 20; m_cy = ay / 20; } }
+		else m_cal = 0;
+	}
+	float dz = m_noise * 3 + 8; if (dz < 14) dz = 14; if (dz > 44) dz = 44;
+	float ex = rx - m_cx, ey = ry - m_cy, e = sqrtf(ex * ex + ey * ey);
+	if (e < dz) {                                         /* at rest: follow the centre slowly (~2 s), learn the noise */
+		float a = dt * 0.5f; m_cx += ex * a; m_cy += ey * a; m_noise += (e - m_noise) * dt * 0.7f;
+		steady_t = 0;
+	} else if (e < 48 && fabsf(rx - px) <= 3 && fabsf(ry - py) <= 3) {   /* held dead still just outside: a new rest? */
+		if (!steady_t) steady_t = t;
+		else if (t - steady_t > 4000) { m_cx = rx; m_cy = ry; steady_t = 0; }
+	} else steady_t = 0;
+	if (fabsf(rx - px) > 3 || fabsf(ry - py) > 3) steady_t = 0;
+	px = rx; py = ry;
+	float f = dt / (dt + 0.05f); sx += (ex - sx) * f; sy += (ey - sy) * f;   /* jitter low-pass */
+	float mag = sqrtf(sx * sx + sy * sy);
+	if (!m_active) m_focus_pos(&m_x, &m_y);               /* hidden: on the focus, the stick goes on from there */
+	pad_ly = 128;
+	if (mag > dz) {
+		float k = (mag - dz) / (110.f - dz); if (k > 1) k = 1;   /* (110: a worn stick may not reach 127) */
+		hold = k > 0.9f ? hold + dt : 0;
+		float boost = hold > 0.35f ? 1 + (hold - 0.35f) * 2 : 1; if (boost > 2) boost = 2;
+		float v = 6 + (54 + 50 * prefs.mspeed) * k * k * k * boost;   /* px/s: 6 at the edge of the dead zone, 210 full tilt (speed 3) */
+		if (m_active && m_target()) v *= 0.45f;
+		float oy = m_y;
+		m_x += sx / mag * v * dt; m_y += sy / mag * v * dt;
+		if (m_x < 0) m_x = 0; if (m_x > SCR_W - 1) m_x = SCR_W - 1;
+		if (m_y < 0) m_y = 0; if (m_y > SCR_H - 1) m_y = SCR_H - 1;
+		if (m_active && oy == m_y && ((m_y <= 0 && sy < -dz) || (m_y >= SCR_H - 1 && sy > dz))) pad_ly = pad->Ly;
+		m_active = 1;
+	} else hold = 0;
+	unsigned dp = pad_now & 0xF0; static unsigned dp_prev; unsigned dp_new = dp & ~dp_prev; dp_prev = dp;   /* (pad_prev loses the d-pad bits below) */
+	{
+		int nav = m_nav_ok();
+		unsigned lrb = PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER, lnew = pad_now & ~pad_prev & lrb;
+		int lst = (state == ST_MENU || state == ST_TITLE || state == ST_SYS || state == ST_SLOTS || state == ST_PREFS) && list.n;
+		unsigned dmove = state == ST_INPUT || lst ? 0xF0 : PSP_CTRL_LEFT | PSP_CTRL_RIGHT;   /* (the keyboard, built-in lists: no wheel, Up / Down move the selection) */
+		if (nav && ((pad_now & ~pad_prev & dmove) || (lnew && !(pad_now & PSP_CTRL_SELECT) && (pad_now & lrb) != lrb)))
+			m_active = 0;                                  /* a focus move (Left / Right / L / R): the cursor hides, the focus is the d-pad's */
+		unsigned ud = dp & (PSP_CTRL_UP | PSP_CTRL_DOWN);
+		if (ud && (m_active || !nav) && state != ST_INPUT && !lst) {   /* cursor shown (or nothing to navigate): Up / Down = the mouse wheel */
+			int dir = ud & PSP_CTRL_UP ? -1 : 1;
+			if (dp_new & ud) { m_wheel = dir; rep_t0 = rep_last = t; }
+			else if (t - rep_t0 > 350 && t - rep_last >= 120) { m_wheel = dir; rep_last = t; }
+			pad_ly = dir < 0 ? 0 : 255;                    /* (held: scrolls like the stick pushed past the edge) */
+			pad_now &= ~ud; pad_prev |= ud;
+		}
+	}
+}
+/* mouse mode in the built-in lists: the hovered row is the selection; Cross on no row does nothing; the stick held
+ * past the top / bottom edge steps the rows (a long slot list) */
+static void mouse_list(void) {
+	if (!m_on() || !list.n) return;
+	if (m_warp) {
+		m_warp = 0;
+		for (int k = 0; k < nmh && mh_gen == list_gen; k++) if (mh[k].i == list.sel) { m_x = mh[k].x + mh[k].w * 0.75f; m_y = mh[k].y + mh[k].h / 2; }
+	}
+	int h = mhit_list();
+	if (h >= 0 && h < list.n) list.sel = h;
+	else if (pressed(PSP_CTRL_CROSS)) m_eat |= PSP_CTRL_CROSS;
+	static unsigned last; unsigned t = now_ms();
+	if (pad_ly != 128 && t - last >= 120) {
+		last = t;
+		if (pad_ly < 128 && list.sel > 0) { list.sel--; keep_first--; }     /* (the rows scroll under the cursor) */
+		else if (pad_ly > 128 && list.sel < list.n - 1) { list.sel++; keep_first++; }
+	}
+}
 static void list_nav(void) {
 	if (!list.n) return;
 	if (pressed(PSP_CTRL_UP)) list.sel = (list.sel + list.n - 1) % list.n;
 	if (pressed(PSP_CTRL_DOWN)) list.sel = (list.sel + 1) % list.n;
+	if (prefs.mouse && !(pad_now & PSP_CTRL_SELECT) && (pad_now & (PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER)) != (PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER)) {
+		if (pressed(PSP_CTRL_LTRIGGER) && list.sel > 0) list.sel--;          /* mouse mode: L / R move the selection like the focus */
+		if (pressed(PSP_CTRL_RTRIGGER) && list.sel < list.n - 1) list.sel++;
+	}
 }
 
 #include "screen.c"
@@ -3368,7 +3747,7 @@ static void pers_save(void) {         /* RPS2: object table, then (name, value) 
 }
 static void pers_load(void) {
 	is_pers = calloc(nvar + 1, 1);
-	for (int i = 0; i < nvar; i++) is_pers[i] = !strncmp(str[var_name[i]], "persistent.", 11);
+	for (int i = 0; i < nvar; i++) is_pers[i] = !strncmp(str[var_name[i]], "persistent.", 11) || !strcmp(str[var_name[i]], "preferences.text_cps");
 	char p[320]; int len; snprintf(p, sizeof p, "%s/persistent.bin", save_dir);
 	unsigned char *b = slurp(p, &len), *q = b;
 	if (b && len >= 4 && !memcmp(b, "RPS2", 4)) {
@@ -3460,7 +3839,7 @@ static void begin_game(void) {
 	vm_frames_clear(); in_focus = in_focus_f = 0; boot_phase = 0;
 	py_run_init();
 	scr_reset();
-	sp = 0; nshown = nprev = 0; memset(atl_base, 0, sizeof atl_base); pc = start_pc; nhist = 0; box_hidden = 0; voice_n = 0; line_voice_n = 0; nvl_n = 0; cam_prog = -1; say_char = say_text = -1;
+	sp = 0; nshown = nprev = 0; memset(atl_base, 0, sizeof atl_base); pc = start_pc; nhist = 0; box_hidden = 0; voice_n = 0; line_voice_n = 0; nvl_n = 0; cam_prog = -1; say_char = say_text = -1; say_keep = 0;
 	{	/* testing: <game>/jump.txt names a label the new game starts at (the rig reaches deep scenes directly) */
 		char p[320]; int l; snprintf(p, sizeof p, "%s/jump.txt", game_dir); unsigned char *a = slurp(p, &l);
 		if (a) {     /* "<label> [var=value ...]": a string value is one of the game's strings, else a number */
@@ -3489,6 +3868,20 @@ static void update(void) {
 	SceCtrlData pad; sceCtrlPeekBufferPositive(&pad, 1);
 	pspurp_remote_apply(&pad);
 	pad_prev = pad_now; pad_now = pad.Buttons; pad_ly = pad.Ly;
+	m_eat = 0;
+	static int r_chord; static unsigned raw_prev; unsigned r_edge = pad_now & ~raw_prev & PSP_CTRL_RTRIGGER; raw_prev = pad_now;   /* (pad_prev may lack the stripped R) */
+	if (!(pad_now & PSP_CTRL_RTRIGGER)) r_chord = 0;
+	if ((pad_now & PSP_CTRL_SELECT) && !(pad_now & PSP_CTRL_LTRIGGER)) {   /* Select+R: mouse mode on / off (the PSPURP menu's item) */
+		if (r_edge) {
+			prefs.mouse = !prefs.mouse; m_active = prefs.mouse; m_warp = prefs.mouse; mouse_changed(3000);
+			if (state == ST_PREFS) prefs_fill();
+			notice(prefs.mouse ? "Mouse cursor on" : "Mouse cursor off");
+			lr_printf("note", "mouse: %s (Select+R)", prefs.mouse ? "on" : "off");
+		}
+		if (pad_now & PSP_CTRL_RTRIGGER) r_chord = 1;
+	}
+	if (r_chord) { pad_now &= ~PSP_CTRL_RTRIGGER; pad_prev &= ~PSP_CTRL_RTRIGGER; }   /* (the chord's R: no focus step until let go) */
+	mouse_update(&pad); s_scrolled = 0;
 	unsigned quit = PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER | PSP_CTRL_START;
 	if ((pad_now & quit) == quit) { exit_requested = 1; return; }
 #ifdef VN_SUSPEND_TEST
@@ -3499,7 +3892,8 @@ static void update(void) {
 #endif
 	int in_game = state == ST_SAY || state == ST_PAUSE || state == ST_TRANS || state == ST_RUN || state == ST_MENU || state == ST_MOVIE;
 	int was_skipping = skipping;
-	skipping = ((pad_now & PSP_CTRL_RTRIGGER) && !(pad_now & PSP_CTRL_LTRIGGER) && in_game) || (autoplay_skip && in_game);
+	/* Triangle held: skip (not with L / R: L+R+Triangle is a chord; not on the keyboard, where it types a space) */
+	skipping = ((pad_now & PSP_CTRL_TRIANGLE) && !(pad_now & (PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER)) && in_game && state != ST_INPUT) || (autoplay_skip && in_game);
 	if (was_skipping && !skipping) music_pending_tick();
 	music_pending_tick();
 	if ((debug_flags & 16384) && is_pers && pressed(PSP_CTRL_CROSS) && in_game) pers_dirty = 1;   /* debug: rewrite persistent.bin on every Cross */
@@ -3542,30 +3936,32 @@ static void update(void) {
 	int adv = pressed(PSP_CTRL_CROSS) || skipping;
 	unsigned el = now_ms() - state_since;
 	if (autoplay_ms && el >= (unsigned)autoplay_ms) adv = 1;
+	if (state == ST_MENU || state == ST_TITLE || state == ST_SYS || state == ST_SLOTS || state == ST_PREFS) mouse_list();
 	switch (state) {
 	case ST_RUN: run(); break;
 	case ST_SAY:
 		if (pressed(PSP_CTRL_START)) { open_sys(); break; }
-		if (pressed(PSP_CTRL_LTRIGGER)) { back_state = ST_SAY; hist_scroll = 0; set_state(ST_HISTORY); break; }
+		if (pressed(PSP_CTRL_SQUARE) || (m_wheel < 0 && !s_scrolled)) { back_state = ST_SAY; hist_scroll = 0; set_state(ST_HISTORY); break; }   /* (wheel up: Ren'Py rolls back; here the history) */
 		if (box_hidden) { if (pad_now & ~pad_prev & 0xF3F9) box_hidden = 0; break; }
-		if (pressed(PSP_CTRL_CIRCLE)) { box_hidden = 1; break; }
+		if (pressed(PSP_CTRL_CIRCLE)) { if (prefs.mouse) open_sys(); else box_hidden = 1; break; }   /* mouse: the right click (game menu) */
+		if (prefs.mouse && pressed(PSP_CTRL_LTRIGGER)) { box_hidden = 1; break; }                  /* (then L hides the box) */
 		{
 			const char *lim = say_lim(), *pe = page_end();
 			int shown_all = lim >= pe, more_pages = (say_page + 1) * say_ps < nlines;
 			if (say_hold && say_hold != say_hold_seen) { say_hold_seen = say_hold; say_hold_since = now_ms(); }
 			if (say_hold && !shown_all && say_hold_ms > 0 && now_ms() - say_hold_since >= (unsigned)say_hold_ms) {   /* {w=t} */
-				say_seg = mk_step(say_hold, NULL); say_start = now_ms(); break;
+				say_seg = mk_step(say_hold, NULL); say_start = now_ms(); step_note(); break;
 			}
 			if (!adv && shown_all && !more_pages && say_has('n')) adv = 1;                    /* {nw} */
 			if (!adv && afm_mode() && (shown_all || say_hold) && !vn_stream_playing(VN_VOICE)) {
 				static const int base[4] = { 0, 3000, 1800, 900 };
 				int nch = 0; for (const char *q = say_seg; q < lim && *q;) { if (*q == MK) { q = mk_step(q, NULL); continue; } utf8(&q); nch++; }
 				int am = afm_mode(); unsigned wait = base[am & 3] + (unsigned)nch * (am == 1 ? 40 : am == 2 ? 25 : 12);
-				if (now_ms() - say_start >= (prefs.cps ? (unsigned)nch * 1000 / prefs.cps : 0) + wait) adv = 1;
+				if (now_ms() - say_start >= (text_cps() ? (unsigned)nch * 1000 / text_cps() : 0) + wait) adv = 1;
 			}
 			if (adv && el > 100) {
 				if (!shown_all && !skipping) {
-					if (say_hold) { say_seg = mk_step(say_hold, NULL); say_start = now_ms(); }   /* past {w} */
+					if (say_hold) { say_seg = mk_step(say_hold, NULL); say_start = now_ms(); step_note(); }   /* past {w} */
 					else say_start = now_ms() - (1u << 24);                                   /* finish typing (up to a {w}) */
 					break;
 				}
@@ -3583,6 +3979,7 @@ static void update(void) {
 		break;
 	case ST_MENU:
 		if (pressed(PSP_CTRL_START)) { open_sys(); break; }
+		if (m_wheel < 0 && !s_scrolled && !list_scrolls && mh_gen == list_gen) { back_state = ST_MENU; hist_scroll = 0; set_state(ST_HISTORY); break; }
 		list_nav();
 		if ((pressed(PSP_CTRL_CROSS) || (autoplay_ms && el >= (unsigned)autoplay_ms)) && list.n) {
 			lr_printf("choice", "%d: %s", list.sel, list.text[list.sel]);
@@ -3643,7 +4040,9 @@ static void update(void) {
 	case ST_HISTORY:
 		if (pressed(PSP_CTRL_UP) && hist_scroll + 1 < nhist) hist_scroll++;
 		if (pressed(PSP_CTRL_DOWN) && hist_scroll > 0) hist_scroll--;
-		if (pressed(PSP_CTRL_CIRCLE) || pressed(PSP_CTRL_LTRIGGER) || pressed(PSP_CTRL_START)) set_state(back_state);
+		if (m_wheel < 0 && hist_scroll + 1 < nhist) hist_scroll++;             /* mouse wheel: down past the newest line returns */
+		if (m_wheel > 0) { if (hist_scroll > 0) hist_scroll--; else { set_state(back_state); break; } }
+		if (pressed(PSP_CTRL_CIRCLE) || pressed(PSP_CTRL_SQUARE) || pressed(PSP_CTRL_START)) set_state(back_state);
 		break;
 	case ST_MOVIE:
 		if (pressed(PSP_CTRL_START)) { open_sys(); break; }
@@ -3651,11 +4050,17 @@ static void update(void) {
 		break;
 	case ST_INPUT:
 		if (autoplay_ms && el > 1500) { if (in_scr && !in_len) input_type('a'); input_done(); if (state == ST_RUN) run(); break; }
+		if (m_on()) {          /* mouse: the hovered key is the selection; Cross on no key does nothing */
+			int k = kb_hit();
+			if (k >= 0) { in_row = kbhit[k].r; in_col = kbhit[k].c; }
+			else if (pressed(PSP_CTRL_CROSS)) m_eat |= PSP_CTRL_CROSS;
+		}
 		if (pressed(PSP_CTRL_UP)) in_row = (in_row + KB_ROWS) % (KB_ROWS + 1);
 		if (pressed(PSP_CTRL_DOWN)) in_row = (in_row + 1) % (KB_ROWS + 1);
 		if (pressed(PSP_CTRL_LEFT)) in_col = in_row == KB_ROWS ? (in_col < 4 ? 8 : in_col < 8 ? 0 : 4) : (in_col + 12) % 13;
 		if (pressed(PSP_CTRL_RIGHT)) in_col = in_row == KB_ROWS ? (in_col < 4 ? 4 : in_col < 8 ? 8 : 0) : (in_col + 1) % 13;
 		if (pressed(PSP_CTRL_CROSS)) { input_key(); if (state == ST_RUN) run(); }
+		else if (pressed(PSP_CTRL_CIRCLE) && in_scr && !in_len) { input_cancel(); if (state == ST_RUN) run(); }
 		else if (pressed(PSP_CTRL_CIRCLE) || pressed(PSP_CTRL_SQUARE)) input_del();
 		else if (pressed(PSP_CTRL_TRIANGLE)) input_type(' ');
 		else if (pressed(PSP_CTRL_START)) { input_done(); if (state == ST_RUN) run(); }
@@ -3851,9 +4256,9 @@ int main(int argc, char *argv[]) {
 	if (debug_flags & 1) lr_line("note", "debug: audio off");
 	else if (vn_audio_init() < 0) lr_printf("warn", "audio: %s", vn_audio_status());
 	vm_note("audio");
-	prefs_load();
+	prefs_load(); mfile_dirty = 1;
 	apply_text_size();
-	if (autoplay_ms) prefs.cps = 0;
+	if (autoplay_ms || (debug_flags & 0x80000)) prefs.cps = 0;    /* step-sync parity rig: instant text like Ren'Py's default */
 	pspurp_remote_set_game("renpy", "renpy");
 	pspurp_remote_start(0);
 	vm_note("remote");

@@ -46,6 +46,7 @@ screen pick():
 screen tick(t=2.0):
     timer t action [Hide("tick"), Jump("too_slow")]
     bar value AnimatedValue(0, t, t, t)
+    imagebutton idle "mm_hover.png" action NullAction() at truecenter
 
 label start:
     scene bg room

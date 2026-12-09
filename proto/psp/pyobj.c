@@ -185,7 +185,7 @@ static void vm_frames_clear(void) { if (!sub_depth) { nvf = 0; fr_base = fr_top 
  * Freed by the GC (marked like objects: VT_STR values in variables, frames, stacks and inside objects). */
 static int nstr_base = -1, str_cap, rs_live, rs_free = -1, *rs_nextf; static unsigned char *rs_mk;
 static char rs_empty[1];
-static int in_focus, in_focus_f;           /* screen input: the InputValue with the keyboard (E_INFOCUS) */
+static int in_focus, in_focus_f, in_focus_how;   /* in_focus_how: the last InputValue action (1 Enable, 0 Disable, 2 Toggle) */           /* screen input: the InputValue with the keyboard (E_INFOCUS) */
 static const char *S_(int v) { return str[v >= 0 && v < nstr ? v : nstr]; }
 static int rs_new(const char *s, int len) {
 	if (nstr_base < 0) {
@@ -769,7 +769,7 @@ static int py_op(int op, int e, int *st, int *sf, int *pn) {
 		}
 		break; }
 	case E_INFOCUS: {             /* InputValue.Enable / Disable / Toggle (the prelude's action): 1 on, 0 off, 2 toggle */
-		int how = exprs[e++]; if (!n) return -1;
+		int how = exprs[e++]; if (!n) return -1; in_focus_how = how;
 		int v = st[n - 1], f = sf[n - 1];
 		int same = f == in_focus_f && v == in_focus && f == VT_OBJ;
 		if (how == 1 || (how == 2 && !same)) { in_focus = v; in_focus_f = f; in_open_pending = 1; }
