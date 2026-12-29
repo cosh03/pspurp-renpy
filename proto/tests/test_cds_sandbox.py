@@ -6,8 +6,11 @@ import json, os, pathlib, subprocess, sys, time
 HERE = pathlib.Path(__file__).resolve().parent.parent
 
 CHILD = r'''
-import resource, sys, json, time
-resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
+import sys, json, time
+try:
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
+except ImportError: pass                 # Windows
 sys.path.insert(0, sys.argv[1])
 import cds
 files = {'lib.py': b'X = 1\n', 'slow.py': b'Y = 2\n'}

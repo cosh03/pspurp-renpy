@@ -173,11 +173,16 @@ enum { OP_SAY = 1, OP_SHOW, OP_SCENE, OP_HIDE, OP_WITH, OP_PLAY, OP_STOP, OP_PAU
        OP_EVAL, OP_SETL, OP_PRET, OP_LOG,                /* classes and objects (pyobj.c): call statement, set local, function return, print() */
        OP_SCALL, OP_FRCLR,                               /* a call that may interact (VM frame, pyobj.c vm_enter), leave every frame (renpy.jump) */
        OP_SAYNW,                                         /* who(what, interact=False): the box is shown under the next interaction */
+       OP_ZORDER,                                        /* show ... zorder z: the next SHOW's zorder */
        OP_SCREEN = 64 /* screen.c */ };
 enum { E_END, E_INT, E_VAR, E_STR, E_BIN, E_NOT, E_NEG, E_RAND, E_CHOICE, E_LIST, E_DICT, E_IN, E_LEN, E_INDEX, E_APPEND, E_REMOVE, E_CLEAR, E_SETITEM, E_ADD, E_PLAYING,
        E_TIME, E_SHUFFLE, E_PICK, E_FLT, E_SCRSHOWN };       /* value types: 0 int, 1 string id, 2 list, 3 dict, 4 float (bits) */
 typedef struct { int path; short ox, oy, w, h; unsigned short ow, oh; unsigned char kind, fmt; unsigned color; } FileRec;
-typedef struct { int attr, group, file; unsigned char dflt; } Ent;
+typedef struct { int attr, group, file; unsigned char dflt; short own; int cond; } Ent;   /* cond: 1 + its LCN1 words offset, 0: none; own: 1 + its OWNP row */
+/* OWNP section: the place a picture has of its own (`show text`, Text(xalign=)). Bit i of set / rel: x, y, x anchor, y anchor given / a fraction */
+typedef struct { int set, rel; float v[4]; } OwnP;
+static OwnP *ownp; static int nownp;
+static int *lcw;                  /* LCN1 words per conditional layer: n_all, n_any, n_not, then the attribute sids */
 typedef struct { int name, layered, n; Ent *e; } Tag;
 typedef struct { short x, xa, y, ya, zoom, alpha; } Place;
 typedef struct { int name; unsigned color; int image; unsigned char nvl, centered; } Char;
@@ -194,7 +199,7 @@ static int scr_w, scr_h, mm_bg, mm_music, start_pc, game_name;
 static int boot_splash_pc = -1, boot_bmm_pc = -1, boot_phase;
 static void boot_next(void);
 static void scr_reset(void);
-#define SCRIPT_FORMAT 6        /* script.bin version this player reads (convert.py SCRIPT_VERSION) */
+#define SCRIPT_FORMAT 9        /* script.bin version this player reads (convert.py SCRIPT_VERSION; 7: OP_ZORDER used; 8: stereo / 44.1 kHz effects; 9: parts of sounds, sounds named at run time) */
 #define SCRIPT_FORMAT_MIN 3    /* 3: no classes / objects; lists are copied on assignment */
 static int script_fmt = SCRIPT_FORMAT;
 static int pyc_load(const int *w, int nw);
@@ -216,6 +221,7 @@ static int ncsw, *csw_fid, *csw_n, **csw_rows;     /* CSW1: run-time ConditionSw
 static int neach; static int *each_fid, *each_var, *each_n; static int **each_rows;
 typedef struct { int var, maxc, n; unsigned char *blend; unsigned *col; float *th; } RcSpec;   /* col/th: [n][4 ch][maxc] */
 static int nrc; static RcSpec *rcs;
+#include "particles.h"
 /* GRP1: groups (Composite / Fixed / layeredimage): children (x, y offsets in screen pixels, file) */
 typedef struct { float x, y; int f; } GKid;
 static int ngrp; static int *grp_fid, *grp_n; static GKid **grp_kids;
@@ -349,6 +355,8 @@ static unsigned char *slurp(const char *path, int *len) {
 }
 
 #define RD(T) ({ T v_; memcpy(&v_, p, sizeof(T)); p += sizeof(T); v_; })
+static int (*tlay)[2], ntlay;                             /* TLAY: tag -> a layer other than master the script shows it on */
+static int (*anam)[4], nanam;                             /* ANAM: original name -> file for music, voice, effects (-1 = not played there; audio_items.c) */
 static void load_script(void) {
 	char path[320]; int len;
 	data_path("script.bin", path, sizeof path);
@@ -440,6 +448,8 @@ static void load_script(void) {
 			int *w = malloc(cnt * 4 + 4); memcpy(w, p, cnt * 4); p += cnt * 4;
 			if (pyc_load(w, cnt) < 0) lr_printf("warn", "script.bin: bad PYC1 section");
 			free(w);
+		} else if (!memcmp(tag, "ANAM", 4) && p + cnt * 16 <= b + len) {      /* sounds the game names at run time (audio_items.c) */
+			nanam = cnt; anam = malloc(cnt * 16 + 16); memcpy(anam, p, cnt * 16); p += cnt * 16;
 		} else if (!memcmp(tag, "LFP1", 4) && p + cnt * 4 <= b + len) {
 			if ((int)cnt == nlabel) { label_fp = malloc(cnt * 4 + 4); memcpy(label_fp, p, cnt * 4); }
 			p += cnt * 4;
@@ -460,6 +470,24 @@ static void load_script(void) {
 				each_fid[i] = RD(int); each_var[i] = RD(int); int k = RD(int); if (k < 0 || p + k * 8 > b + len) { neach = i; break; }
 				each_n[i] = k; each_rows[i] = malloc(k * 8 + 8); memcpy(each_rows[i], p, k * 8); p += k * 8;
 			}
+		} else if (!memcmp(tag, "LCN1", 4)) {          /* layeredimage layers' if_all / if_any / if_not */
+			int nw = 0, cap = 0; free(lcw); lcw = NULL;
+			for (unsigned i = 0; i < cnt && p + 20 <= b + len; i++) {
+				int ti = RD(int), ej = RD(int), na = RD(int), ny = RD(int), nn = RD(int), k = na + ny + nn;
+				if (na < 0 || ny < 0 || nn < 0 || k > 4096 || p + k * 4 > b + len) break;
+				if (nw + 3 + k > cap) { cap = (nw + 3 + k) * 2 + 64; int *nl = realloc(lcw, cap * 4); if (!nl) break; lcw = nl; }
+				lcw[nw] = na; lcw[nw + 1] = ny; lcw[nw + 2] = nn; memcpy(&lcw[nw + 3], p, k * 4); p += k * 4;
+				if (ti >= 0 && ti < ntag && ej >= 0 && ej < tags[ti].n) tags[ti].e[ej].cond = nw + 1;
+				nw += 3 + k;
+			}
+		} else if (!memcmp(tag, "TLAY", 4) && p + cnt * 8 <= b + len) {
+			ntlay = cnt; tlay = malloc(cnt * 8 + 8); memcpy(tlay, p, cnt * 8); p += cnt * 8;
+		} else if (!memcmp(tag, "OWNP", 4) && cnt < 32767 && p + cnt * 32 <= b + len) {
+			nownp = 0; ownp = malloc(cnt * sizeof(OwnP) + 1); if (!ownp) break;
+			for (unsigned i = 0; i < cnt; i++) {
+				int ti = RD(int), ej = RD(int); OwnP *o = &ownp[nownp++]; memcpy(o, p, sizeof *o); p += sizeof *o;
+				if (ti >= 0 && ti < ntag && ej >= 0 && ej < tags[ti].n) tags[ti].e[ej].own = nownp;
+			}
 		} else if (!memcmp(tag, "RCL1", 4)) {
 			nrc = 0; rcs = calloc(cnt + 1, sizeof(RcSpec));
 			for (unsigned i = 0; i < cnt && p + 12 <= b + len; i++) {
@@ -475,6 +503,22 @@ static void load_script(void) {
 				}
 				nrc = i + 1;
 			}
+		} else if (!memcmp(tag, "PART", 4)) {          /* moving particles: their file record is an empty group */
+			npart = 0; parts = calloc(cnt < 256 ? cnt + 1 : 1, sizeof(PartRec));
+			for (unsigned i = 0; parts && cnt < 256 && i < cnt && p + 72 <= b + len; i++) {
+				PartRec *r = &parts[npart]; r->fid = RD(int); r->img = RD(int); r->n = RD(int); r->flags = RD(int);
+				r->border = RD(float); for (int j = 0; j < 2; j++) r->xs[j] = RD(float); for (int j = 0; j < 2; j++) r->ys[j] = RD(float); r->start = RD(float);
+				for (int j = 0; j < 2; j++) r->al[j] = RD(float); for (int j = 0; j < 2; j++) r->zo[j] = RD(float);
+				r->path = RD(int); r->mw = RD(int); r->mh = RD(int); r->cell = RD(int); int mb = r->mw * r->mh;
+				if (r->mw < 0 || r->mh < 0 || r->mw > 512 || r->mh > 512 || p + mb > b + len) break;
+				if (mb && r->cell > 0 && (r->mask = malloc(mb))) memcpy(r->mask, p, mb);
+				p += (mb + 3) & ~3;
+				if (r->n > PT_MAX) r->n = PT_MAX;
+				if (r->fid < 0 || r->fid >= nfile || r->img < 0 || r->img >= nfile || r->n < 1) { free(r->mask); r->mask = NULL; continue; }
+				files[r->fid].kind = 11; npart++;
+			}
+			if (p + 4 <= b + len) p = paths_read(p, b + len);
+			for (int i = 0; i < npart; i++) if (parts[i].path >= nppath) parts[i].path = -2;       /* its paths are missing: not drawn */
 		} else break;                        /* unknown section: stop (newer converter) */
 	}
 	for (int i = 0; i < nvar; i++) if (var_str_init[i] == 2 || var_str_init[i] == 3) var_list_reset(i);
@@ -804,6 +848,7 @@ static int tex_psm(Tex *tx) {
 static void s_draw_file(int f, float x, float y, float w, float h, unsigned color);
 /* EACH: one picture per element of a list variable (string element -> file) */
 static int each_of(int f) { for (int k = 0; k < neach; k++) if (each_fid[k] == f) return k; return -1; }
+static void draw_parts(int f, float x, float y, float w, float h, unsigned color);      /* particles.c */
 static int grp_of(int f) { for (int k = 0; k < ngrp; k++) if (grp_fid[k] == f) return k; return -1; }
 
 /* textured quad in 64-texel strips (GE texture cache friendly) and power-of-two row bands (the declared
@@ -856,7 +901,7 @@ static void blit(void *px, int fmt, int tw, int th, int stride, float x, float y
 }
 
 /* ---- font */
-typedef struct { unsigned cp; unsigned short x, y; unsigned char w, h; signed char xo, yo; unsigned char adv; } Glyph;
+typedef struct { unsigned cp; unsigned short x, y; unsigned char w, h; signed char xo, yo; unsigned char adv; signed char af; } Glyph;   /* af: ADVF, exact advance - adv in 1/128 px */
 typedef struct { int size, lineh, asc, n; Glyph *g; } Font;
 #define MAXFONT 96             /* atlas entries (the converter merges sizes down to 12 for the PSP, 96 at original scale) */
 static Font fonts[MAXFONT];
@@ -878,7 +923,7 @@ static void load_font(void) {
 		f->g = malloc(f->n * sizeof(Glyph));
 		for (int j = 0; j < f->n; j++) {
 			Glyph *g = &f->g[j]; g->cp = RD(unsigned); g->x = RD(unsigned short); g->y = RD(unsigned short);
-			g->w = RD(unsigned char); g->h = RD(unsigned char); g->xo = RD(signed char); g->yo = RD(signed char); g->adv = RD(unsigned char);
+			g->w = RD(unsigned char); g->h = RD(unsigned char); g->xo = RD(signed char); g->yo = RD(signed char); g->adv = RD(unsigned char); g->af = 0;
 		}
 	}
 	unsigned zl = RD(unsigned);
@@ -915,6 +960,11 @@ static void load_font(void) {
 				}
 			}
 		}
+	}
+	if (p + 8 <= b + len && !memcmp(p, "ADVF", 4)) {     /* advance fractions, one per glyph in font order (older data: none) */
+		p += 4; int na = RD(unsigned);
+		for (int i = 0; i < nf && i < MAXFONT && na > 0; i++)
+			for (int j = 0; j < fonts[i].n && na > 0 && p < b + len; j++, na--) fonts[i].g[j].af = (signed char)*p++;
 	}
 	free(b);
 }
@@ -981,9 +1031,11 @@ static const char *mk_step(const char *p, TStyle *t) {
 	return q;
 }
 static int ts_size(const TStyle *t) { return t->nz ? t->size[t->nz - 1] : 100; }
-static int glyph_adv(const Font *f, const Glyph *g, const TStyle *t) {
+static float glyph_adv(const Font *f, const Glyph *g, const TStyle *t) {
 	if (!g) return 0;
-	int sz = t ? ts_size(t) : 100, a = sz == 100 ? g->adv : g->adv * sz / 100;
+	float a = g->adv + g->af * (1.f / 128);          /* the exact advance: pen positions do not drift (rounded ones did) */
+	int sz = t ? ts_size(t) : 100;
+	if (sz != 100) a = a * sz / 100;
 	return a + (t && t->bo ? 1 : 0);
 }
 /* style in effect at s, scanning from origin */
@@ -992,12 +1044,12 @@ static void ts_at(TStyle *t, const char *origin, const char *s) {
 	for (const char *q = origin; q && q < s && *q;) { if (*q == MK) q = mk_step(q, t); else q++; }
 }
 static int text_w(const Font *f, const char *s, const char *end) {
-	TStyle t; ts_init(&t); int w = 0;
+	TStyle t; ts_init(&t); float w = 0;
 	while (*s && (!end || s < end)) {
 		if (*s == MK) { s = mk_step(s, &t); continue; }
 		w += glyph_adv(f, glyph(f, utf8(&s)), &t);
 	}
-	return w;
+	return (int)ceilf(w - 0.02f);       /* (whole pixels, never narrower than the drawn text) */
 }
 static int font_page(const Font *f) { return f->n && atlas_h > 512 ? f->g[0].y / 512 : 0; }   /* 512 px atlas pages (PSP texture limit) */
 static void text_begin(const Font *f) {
@@ -1066,7 +1118,8 @@ static void draw_line(int fi, float x, float y, const char *origin, const char *
 			col = col_alpha(col, t.na ? t.alpha[t.na - 1] : 100);
 			if (!main_pass) { unsigned oc = outline ? (t.no ? t.ocol[t.no - 1] : text_outline_col) : 0xFF000000; col = (oc & 0xFFFFFF) | ((((oc >> 24) * (col >> 24)) / 255) << 24); }
 			if (g->w > 2) {
-				float gx = cx + g->xo * k_ + ox, gy = y + f->asc + (g->yo - f->asc) * k_ + oy, gw = g->w * k_, gh = g->h * k_;
+				/* 1:1 glyphs at the nearest whole pixel of the exact pen position (nearest sampling) */
+				float gx = (sz == 100 ? floorf(cx + 0.5f) : cx) + g->xo * k_ + ox, gy = y + f->asc + (g->yo - f->asc) * k_ + oy, gw = g->w * k_, gh = g->h * k_;
 				for (int b = 0; b <= (t.bo ? 1 : 0); b++) {
 					if (t.it) {          /* shear: the top leans right by 0.2 of the glyph's height above the baseline */
 						float base = y + f->asc, sh = 0.2f, xt = gx + b + (base - gy) * sh, xb = gx + b + (base - gy - gh) * sh;
@@ -1113,11 +1166,11 @@ static int wrap(int fi, const char *s, int maxw, const char **ls, const char **l
 	const Font *f = &fonts[fi]; int n = 0; TStyle t; ts_init(&t);
 	fc.wraps++;
 	while (*s && n < MAXLINES) {
-		const char *p = s, *brk = NULL; int w = 0; TStyle at_brk = t, tl = t;
+		const char *p = s, *brk = NULL; float w = 0; TStyle at_brk = t, tl = t;
 		while (*p && *p != '\n') {
 			if (*p == MK) { p = mk_step(p, &tl); continue; }
 			const char *c0 = p; unsigned cp = utf8(&p); const Glyph *g = glyph(f, cp);
-			int ga = glyph_adv(f, g, &tl);
+			float ga = glyph_adv(f, g, &tl);
 			if (cp == ' ') {           /* Ren'Py counts a word's trailing space: the word fits only when it does too */
 				if (w + ga > maxw + wrap_slack && brk) { p = brk; tl = at_brk; break; }     /* (the word before goes down) */
 				brk = c0; at_brk = tl;
@@ -1163,30 +1216,55 @@ static int text_lay(int fi, const char *t, int maxw, const char **a, const char 
 }
 
 /* ------------------------------------------------------------------------------------------------ scene state */
-#define MAXSHOW 16
-#define MAXATTR 8
-typedef struct { int tag, place, layer, nattr; int attr[MAXATTR]; unsigned t0; } Shown;   /* layer: draw order, master = 0; t0: shown at (ms) */
-static Shown shown[MAXSHOW], prev[MAXSHOW];
-static int nshown, nprev;
+#define MAXATTR 16
+typedef struct { int tag, place, layer, nattr; int attr[MAXATTR]; unsigned t0; int z, posn; } Shown;   /* layer: draw order, master = 0; t0: shown at (ms); z: zorder in its layer; posn: placed by a Position() (not in saves) */
+static int show_z, show_z_set;     /* OP_ZORDER: the next SHOW's zorder */
+static Shown *shown, *prev;        /* both show_cap long; as many as the game shows (a flipbook of `show f1`, `show f2` ... adds one picture a frame until the next scene) */
+static int nshown, nprev, show_cap;
+static int shown_grow(int n) {     /* room for n pictures; 0 = out of memory */
+	if (n <= show_cap) return 1;
+	int cap = show_cap ? show_cap : 32; while (cap < n) cap *= 2;
+	Shown *a = realloc(shown, cap * sizeof *a); if (a) shown = a;
+	Shown *b = realloc(prev, cap * sizeof *b); if (b) prev = b;
+	if (a && b) { show_cap = cap; return 1; }
+	static int warned; if (!warned++) lr_printf("warn", "no memory for %d shown pictures", n);
+	return 0;
+}
 
+/* Ren'Py SceneLists.add: an image goes before the first image of its layer with a higher zorder (else last);
+ * one shown again with its zorder unchanged keeps its place */
+static void zorder_place(int i, int z, int isnew) {
+	if (i < 0 || i >= nshown || (!isnew && shown[i].z == z)) return;
+	Shown t = shown[i]; t.z = z;
+	memmove(&shown[i], &shown[i + 1], (nshown - i - 1) * sizeof(Shown));
+	int j = 0; while (j < nshown - 1 && !(shown[j].layer == t.layer && shown[j].z > z)) j++;
+	memmove(&shown[j + 1], &shown[j], (nshown - 1 - j) * sizeof(Shown)); shown[j] = t;
+}
 static int find_shown(Shown *s, int n, int tag, int layer) { for (int i = 0; i < n; i++) if (s[i].tag == tag && s[i].layer == layer) return i; return -1; }
 static int find_tag(Shown *s, int n, int tag) { for (int i = 0; i < n; i++) if (s[i].tag == tag) return i; return -1; }
 static int has_attr(const Shown *s, int a) { for (int i = 0; i < s->nattr; i++) if (s->attr[i] == a) return 1; return 0; }
 static void del_attr(Shown *s, int a) { for (int i = 0; i < s->nattr; i++) if (s->attr[i] == a) { s->attr[i] = s->attr[--s->nattr]; i--; } }
 static unsigned misses;
 
+static void own_base(const Shown *s), own_keep(Shown *s, const OwnP *old);
+/* the place of its own the shown variant has, NULL: none */
+static const OwnP *own_of(const Shown *s) {
+	const Tag *t = &tags[s->tag]; int j = s->attr[0];
+	return !t->layered && s->nattr && j >= 0 && j < t->n && t->e[j].own > 0 ? &ownp[t->e[j].own - 1] : NULL;
+}
 static void show_image(int tid, int place, int layer, int na, const int *attrs, int keep_if_hidden_only) {
 	if (tid < 0 || tid >= ntag) return;
 	Tag *t = &tags[tid];
 	int i = keep_if_hidden_only ? find_tag(shown, nshown, tid) : find_shown(shown, nshown, tid, layer);
 	if (i < 0) {
 		if (keep_if_hidden_only) return;     /* say attributes for a hidden image: ignored (no side images) */
-		if (nshown >= MAXSHOW) return;
+		if (!shown_grow(nshown + 1)) return;
 		i = nshown++; memset(&shown[i], 0, sizeof(Shown)); shown[i].tag = tid; shown[i].place = -1; shown[i].layer = layer; shown[i].t0 = now_ms();
-		if (t->layered) for (int j = 0; j < t->n; j++) if (t->e[j].dflt && shown[i].nattr < MAXATTR) shown[i].attr[shown[i].nattr++] = t->e[j].attr;
+		if (t->layered) for (int j = 0; j < t->n; j++) if (t->e[j].dflt && shown[i].nattr < MAXATTR && !has_attr(&shown[i], t->e[j].attr)) shown[i].attr[shown[i].nattr++] = t->e[j].attr;
 		if (!t->layered) shown[i].attr[0] = -1, shown[i].nattr = 1;
 	}
 	Shown *s = &shown[i];
+	const OwnP *old = s->place == -1 ? own_of(s) : NULL;
 	if (place != -1) { s->place = place; if (place < -1) s->t0 = now_ms(); }    /* ATL restarts when shown again */
 	if (t->layered) {
 		for (int k = 0; k < na; k++) {
@@ -1196,6 +1274,13 @@ static void show_image(int tid, int place, int layer, int na, const int *attrs, 
 			if (j == t->n) { misses++; continue; }
 			if (t->e[j].group >= 0) for (int m = 0; m < t->n; m++) if (t->e[m].group == t->e[j].group && m != j) del_attr(s, t->e[m].attr);
 			if (!has_attr(s, attrs[k]) && s->nattr < MAXATTR) s->attr[s->nattr++] = attrs[k];
+		}
+		/* Ren'Py recomputes defaults per display: a group left with none of its attributes (show x -sad) shows its default again */
+		for (int j = 0; j < t->n; j++) {
+			const Ent *e = &t->e[j];
+			if (!e->dflt || e->group < 0 || e->attr < 0 || has_attr(s, e->attr) || s->nattr >= MAXATTR) continue;
+			int any = 0; for (int m = 0; m < t->n && !any; m++) if (t->e[m].group == e->group && t->e[m].attr >= 0 && has_attr(s, t->e[m].attr)) any = 1;
+			if (!any) s->attr[s->nattr++] = e->attr;
 		}
 	} else {
 		char key[128] = ""; int kl = 0;
@@ -1210,6 +1295,8 @@ static void show_image(int tid, int place, int layer, int na, const int *attrs, 
 		else if (s->attr[0] < 0) { s->attr[0] = 0; misses++; }
 		else if (na) misses++;
 	}
+	if (place == -1) own_keep(s, old);
+	own_base(s);
 }
 
 /* flip_w > 0: mirror inside a canvas of that width starting at x (tiles and crop offsets mirrored too) */
@@ -1266,18 +1353,19 @@ static int draw_movie_file(int f, float x, float y, float zoom, unsigned color, 
 	if (st) draw_tex(st, x + files[m->first].ox * zoom, y + files[m->first].oy * zoom, zoom, color);
 	return 1;
 }
-static void sound_play(int ch, int f, int loop);
+static void sound_play(int ch, int f, int loop, int looped);
+static void clips_stop(int c);
 static void movie_sync(void) {         /* after a frame: start / stop the decoder to match what was drawn */
 	vn_movie_poll();
 	if (vn_suspending || vn_resume_gen != (unsigned)movie_gen) {      /* sleep: files are invalid; restart after */
-		if (movie_active >= 0) { vn_movie_close(); if (movie_clip) vn_clip_stop(2); movie_clip = 0; movie_active = -1; }
+		if (movie_active >= 0) { vn_movie_close(); if (movie_clip) clips_stop(2); movie_clip = 0; movie_active = -1; }
 		if (!vn_suspending) movie_gen = vn_resume_gen;
 		movie_want = -1; return;
 	}
 	int want = movie_want; movie_want = -1;
 	if (want == movie_active) { movie_idle = 0; return; }
 	if (want < 0 && ++movie_idle < 3) return;
-	if (movie_active >= 0) { vn_movie_stop(); if (movie_clip) vn_clip_stop(2); movie_clip = 0; movie_active = -1; }
+	if (movie_active >= 0) { vn_movie_stop(); if (movie_clip) clips_stop(2); movie_clip = 0; movie_active = -1; }
 	if (want >= 0 && (mem_low() || vm_free_kb() < MEM_CRIT_KB + vn_movie_need_kb())) {      /* it would take us below the critical floor */
 		static unsigned nskip; char t[64]; snprintf(t, sizeof t, "free_kb=%u need_kb=%u", vm_free_kb(), vn_movie_need_kb());
 		lr_tty_line("low memory: movie skipped ", t); if (!mem_low_flag && nskip++ < 8) lr_line("mem", t);
@@ -1289,7 +1377,7 @@ static void movie_sync(void) {         /* after a frame: start / stop the decode
 		movie_active = want; movie_idle = 0;
 		if (debug_flags & 128) lr_printf("moviereq", "%s audio=%d", str[files[want].path], (m->flags & 2) && m->audio >= 0 ? m->audio : -1);
 		if (vn_movie_open(path, m->flags & 1, m->ticks) == 0 && (m->flags & 2) && m->audio >= 0 && files[m->audio].kind == 3) {
-			sound_play(2, m->audio, m->flags & 1); movie_clip = 1;
+			clips_stop(2); sound_play(2, m->audio, m->flags & 1, 0); movie_clip = 1;
 		}
 	}
 }
@@ -1297,17 +1385,30 @@ static void movie_sync(void) {         /* after a frame: start / stop the decode
 /* the layer entries of tag t drawn for this state (layered: always + active attributes; plain: one entry) */
 static int ent_active(const Tag *t, const Shown *s, int j) {
 	const Ent *e = &t->e[j];
-	return t->layered ? (e->attr < 0 || has_attr(s, e->attr)) : j == s->attr[0];
+	if (!t->layered) return j == s->attr[0];
+	if (e->attr >= 0 && !has_attr(s, e->attr)) return 0;
+	if (e->cond && lcw) {                 /* Ren'Py Layer.check: all of if_all, one of if_any (if any), none of if_not */
+		const int *w = &lcw[e->cond - 1], *a = w + 3;
+		for (int k = 0; k < w[0]; k++) if (!has_attr(s, a[k])) return 0;
+		int any = !w[1]; for (int k = 0; k < w[1]; k++) if (has_attr(s, a[w[0] + k])) any = 1;
+		if (!any) return 0;
+		for (int k = 0; k < w[2]; k++) if (has_attr(s, a[w[0] + w[1] + k])) return 0;
+	}
+	return 1;
 }
 
 /* ---- ATL evaluation: the state at time e (ms) is computed from the start every frame (stateless) */
 enum { AP_XPOS = 1, AP_YPOS, AP_XANCHOR, AP_YANCHOR, AP_XOFF, AP_YOFF, AP_ZOOM, AP_XZOOM, AP_YZOOM, AP_ALPHA, AP_ROT, AP_CROPX, AP_CROPY, AP_CROPW, AP_CROPH,
        AP_AROUNDX, AP_AROUNDY, AP_ANGLE, AP_RADIUS, AP_XSIZE, AP_YSIZE, AP_XTILE, AP_YTILE,
-       AP_POLAR, AP_N };   /* AP_POLAR: 1 once angle/radius were set; sizes/crop w 0 = unset */
+       /* 3D stage: zpos (px), zzoom (0/1), perspective (z11 in px, 0 = off), matrixtransform as per-axis scale - 1 and
+        * offset (px), matrixanchor (unset = the box centre) */
+       AP_ZPOS, AP_ZZOOM, AP_PERSP, AP_MSX, AP_MSY, AP_MSZ, AP_MOX, AP_MOY, AP_MOZ, AP_MAX, AP_MAY,
+       AP_POLAR, AP_MANCH, AP_N };   /* AP_POLAR: 1 once angle/radius were set; AP_MANCH: 1 once matrixanchor was set;
+                                      * sizes/crop w 0 = unset */
 typedef struct { float v[AP_N]; unsigned char rel[AP_N]; float dim[AP_N]; } AtlState;   /* dim: px of 1.0 for fractions */
 static float atl_f(int w) { union { int i; float f; } u; u.i = w; return u.f; }
 static float atl_px(const AtlState *a, int k) { return a->rel[k] ? a->v[k] * a->dim[k] : a->v[k]; }
-static void atl_put(AtlState *a, int pw, float v) { int k = pw & 255; if (k > 0 && k < AP_N) { a->v[k] = v; a->rel[k] = (pw & 256) ? 1 : 0; if (k == AP_ANGLE || k == AP_RADIUS) a->v[AP_POLAR] = 1; } }
+static void atl_put(AtlState *a, int pw, float v) { int k = pw & 255; if (k > 0 && k < AP_POLAR) { a->v[k] = v; a->rel[k] = (pw & 256) ? 1 : 0; if (k == AP_ANGLE || k == AP_RADIUS) a->v[AP_POLAR] = 1; if (k == AP_MAX || k == AP_MAY) a->v[AP_MANCH] = 1; } }
 /* polar coordinates (around/angle/radius): Ren'Py sets the position from them, angle 0 = up, clockwise */
 static void atl_polar(AtlState *a) {
 	if (a->v[AP_POLAR] == 0) return;
@@ -1390,9 +1491,32 @@ static float atl_block(const int *w, int len, float e, AtlState *a, int depth) {
 /* `show tag:` with a new ATL block on an image already showing: Ren'Py's new transform starts from the old one's
  * properties (position, zoom, alpha ...). Kept per (tag, layer) apart from Shown (whose layout is in the saves). */
 typedef struct { int tag, layer, valid; float v[AP_N]; unsigned char rel[AP_N]; } AtlBase;
-static AtlBase atl_base[MAXSHOW];
+static AtlBase *atl_base; static int natl_base;
 static const AtlBase *atl_base_cur;          /* the base the next atl_eval starts from */
-static AtlBase *atl_base_of(int tag, int layer) { for (int i = 0; i < MAXSHOW; i++) if (atl_base[i].valid && atl_base[i].tag == tag && atl_base[i].layer == layer) return &atl_base[i]; return NULL; }
+static AtlBase *atl_base_of(int tag, int layer) { for (int i = 0; i < natl_base; i++) if (atl_base[i].valid && atl_base[i].tag == tag && atl_base[i].layer == layer) return &atl_base[i]; return NULL; }
+static AtlBase *atl_base_new(void) {         /* a free entry (NULL: out of memory) */
+	for (int i = 0; i < natl_base; i++) if (!atl_base[i].valid) return &atl_base[i];
+	int n = natl_base ? natl_base * 2 : 16; AtlBase *b = realloc(atl_base, n * sizeof *b); if (!b) return NULL;
+	memset(b + natl_base, 0, (n - natl_base) * sizeof *b); atl_base = b; b += natl_base; natl_base = n; return b;
+}
+static void atl_base_clear(void) { for (int i = 0; i < natl_base; i++) atl_base[i].valid = 0; }
+static void own_into(AtlBase *b, const OwnP *o) {
+	for (int i = 0; i < 4; i++) if (o->set >> i & 1) { b->v[AP_XPOS + i] = o->v[i]; b->rel[AP_XPOS + i] = o->rel >> i & 1; }
+}
+/* shown with a program: what the picture says about its own place comes before what its tag had and the default place (Ren'Py:
+ * Transform.get_placement asks the child first). Also after a load, which has no starting points: the default one, then this */
+static void own_base(const Shown *s) {
+	const OwnP *o = s->place < -1 ? own_of(s) : NULL; if (!o) return;
+	AtlBase *b = atl_base_of(s->tag, s->layer);
+	if (!b) {
+		if (!(b = atl_base_new())) return;
+		memset(b, 0, sizeof *b); b->tag = s->tag; b->layer = s->layer; b->valid = 1;
+		b->v[AP_XPOS] = b->v[AP_XANCHOR] = .5f; b->v[AP_YPOS] = b->v[AP_YANCHOR] = 1.f;
+		b->rel[AP_XPOS] = b->rel[AP_YPOS] = b->rel[AP_XANCHOR] = b->rel[AP_YANCHOR] = 1;
+		b->v[AP_ZOOM] = b->v[AP_XZOOM] = b->v[AP_YZOOM] = b->v[AP_ALPHA] = 1.f;
+	}
+	own_into(b, o);
+}
 static int atl_pos_unset;
 static void atl_eval(int prog, unsigned t0, float img_w, float img_h, AtlState *a) {
 	memset(a, 0, sizeof *a);
@@ -1408,6 +1532,42 @@ static void atl_eval(int prog, unsigned t0, float img_w, float img_h, AtlState *
 }
 
 static int cam_prog = -1; static unsigned cam_t0;   /* camera: an ATL program applied to the master layer */
+/* the camera program's starting state: Ren'Py's camera statement keeps the old camera transform's properties
+ * (perspective, anchors ...) and runs the new ATL from there; a new camera starts at the layer's top-left */
+static AtlBase cam_base;
+static void cam_eval(AtlState *cs) {
+	if (cam_base.valid) atl_base_cur = &cam_base;
+	else { static AtlBase d; memset(&d, 0, sizeof d); d.valid = 1; d.v[AP_ZOOM] = d.v[AP_XZOOM] = d.v[AP_YZOOM] = d.v[AP_ALPHA] = 1.f; atl_base_cur = &d; }
+	atl_eval(-2 - cam_prog, cam_t0, gw, gh, cs);
+}
+static void cam_set(int prog) {
+	AtlBase nb; memset(&nb, 0, sizeof nb);
+	if (prog < -1 && cam_prog < -1) { AtlState cs; cam_eval(&cs); memcpy(nb.v, cs.v, sizeof nb.v); memcpy(nb.rel, cs.rel, sizeof nb.rel); nb.valid = 1; }
+	cam_base = nb; cam_prog = prog; cam_t0 = now_ms();
+}
+/* 3D stage on one axis (0 = x, 1 = y), Ren'Py's matrix order: the image's box [b0, b0 + bl) (layer px) goes through its
+ * own matrixtransform (about matrixanchor) and zzoom (about the box centre), then a perspective camera's placement
+ * (moves the camera, so the scene the other way) and matrixtransform, then the projection z11 / (z11 - z) about the
+ * layer centre (f). Every step is a scale + offset, so the result is k * x + d. */
+static void stage_axis(int ax, const AtlState *as, const AtlState *cs, float q, float f, float b0, float bl, float gdim, float *k, float *d) {
+	float a = b0, b = b0 + bl, m = b0 + bl / 2;
+	if (as) {
+		float s = 1 + as->v[AP_MSX + ax], o = as->v[AP_MOX + ax];
+		float c = b0 + (as->v[AP_MANCH] ? (as->rel[AP_MAX + ax] ? as->v[AP_MAX + ax] * bl : as->v[AP_MAX + ax]) : bl / 2);
+		a = s * (a - c) + c + o; b = s * (b - c) + c + o;
+	}
+	a = m + q * (a - m); b = m + q * (b - m);
+	if (cs) {
+		float an = cs->rel[AP_XANCHOR + ax] ? cs->v[AP_XANCHOR + ax] * gdim : cs->v[AP_XANCHOR + ax];
+		float pl = atl_px(cs, AP_XPOS + ax) + cs->v[AP_XOFF + ax] - an;
+		float s = 1 + cs->v[AP_MSX + ax], o = cs->v[AP_MOX + ax];
+		float c = cs->v[AP_MANCH] ? (cs->rel[AP_MAX + ax] ? cs->v[AP_MAX + ax] * gdim : cs->v[AP_MAX + ax]) : gdim / 2;
+		a -= pl; b -= pl;
+		a = s * (a - c) + c + o; b = s * (b - c) + c + o;
+		a = gdim / 2 + (a - gdim / 2) * f; b = gdim / 2 + (b - gdim / 2) * f;
+	}
+	*k = bl > 0 ? (b - a) / bl : 1; *d = a - *k * b0;
+}
 static float shake_x, shake_y;
 static float move_t = 1; static int move_warp;   /* TR_MOVE progress: images glide from their place in prev[] */
 /* file kind 8: dynamic text (template with \x01e<expr>\x02 interpolations) drawn from the font at w/10 px;
@@ -1436,9 +1596,9 @@ static void draw_dyn_text(const FileRec *fr, float x0, float y0, float zoom, uns
 	if (zoom != 1.f) { char b2[176]; snprintf(b2, sizeof b2, "%cz%d;%s", MK, (int)(zoom * 100), buf); draw_text(fi, x, y - f->asc * (1 - k * zoom), b2, NULL, c, 0); }
 	else draw_text(fi, x, y - f->asc * (1 - k), buf, NULL, c, 0);
 }
-static Shown prev[];
-static int nprev;     /* screen shake (hpunch/vpunch/Shake): offset of every shown image */
-static void draw_shown(const Shown *s, unsigned alpha_mul) {
+/* probe: draws nothing, returns 1 when the picture hides everything below it (opaque over the whole game area) */
+static int draw_shown(const Shown *s, unsigned alpha_mul, int probe) {
+	int covers = 0;
 	Tag *t = &tags[s->tag];
 	Place pl = { SCR_W / 2, 500, SCR_H - 1, 1000, 1000, 1000 };
 	if (s->place >= 0 && s->place < nplace) pl = places[s->place];
@@ -1474,17 +1634,46 @@ static void draw_shown(const Shown *s, unsigned alpha_mul) {
 		if (fr->kind == 8) { char tb[160]; dyn_text(fr, tb, sizeof tb, &fow, &foh); }
 		if (first) {
 			W = fow * zoom; float H = foh * zoom_y;
+			float bx, by, bw, bh;          /* the placed box (screen px), for the 3D stage below */
 			if (atl) {
 				float Wv = (clip ? cr[2] : fow) * zoom * ntx, Hv = (clip ? cr[3] : foh) * zoom_y * nty;   /* the visible box */
 				as.dim[AP_XANCHOR] = Wv; as.dim[AP_YANCHOR] = Hv;
 				x0 = gx + atl_px(&as, AP_XPOS) + as.v[AP_XOFF] - (as.rel[AP_XANCHOR] ? as.v[AP_XANCHOR] * Wv : as.v[AP_XANCHOR] * zoom) + shake_x;
 				y0 = gy + atl_px(&as, AP_YPOS) + as.v[AP_YOFF] - (as.rel[AP_YANCHOR] ? as.v[AP_YANCHOR] * Hv : as.v[AP_YANCHOR] * zoom_y) + shake_y;
 				blit_rot = as.v[AP_ROT] * 0.017453293f; blit_cx = x0 + Wv / 2; blit_cy = y0 + Hv / 2;
+				bx = x0; by = y0; bw = Wv; bh = Hv;
 				if (clip) { x0 -= cr[0] * zoom; y0 -= cr[1] * zoom_y; }     /* the image origin: the crop's corner at the box */
-			} else { x0 = pl.x - pl.xa / 1000.f * W + shake_x; y0 = pl.y - pl.ya / 1000.f * H + shake_y; }
+			} else {
+				float px = pl.x, py = pl.y, ax = pl.xa / 1000.f * W, ay = pl.ya / 1000.f * H;
+				const OwnP *o = s->place == -1 ? own_of(s) : NULL;      /* no at list: its own place */
+				if (o) {
+					if (o->set & 1) px = gx + (o->rel & 1 ? o->v[0] * gw : o->v[0]);
+					if (o->set & 2) py = gy + (o->rel & 2 ? o->v[1] * gh : o->v[1]);
+					if (o->set & 4) ax = o->rel & 4 ? o->v[2] * W : o->v[2] * zoom;
+					if (o->set & 8) ay = o->rel & 8 ? o->v[3] * H : o->v[3] * zoom_y;
+				}
+				x0 = px - ax + shake_x; y0 = py - ay + shake_y; bx = x0; by = y0; bw = W; bh = H;
+			}
 			first = 0;
-			if (s->layer == 0 && cam_prog < -1) {          /* camera: zoom and move the whole master layer */
-				AtlState cs; atl_eval(-2 - cam_prog, cam_t0, gw, gh, &cs);
+			AtlState cs; int cam = s->layer == 0 && cam_prog < -1;
+			if (cam) cam_eval(&cs);
+			float z11 = cam ? cs.v[AP_PERSP] : 0;
+			int own = atl && (as.v[AP_MSX] || as.v[AP_MSY] || as.v[AP_MOX] || as.v[AP_MOY] || (z11 > 0 && (as.v[AP_ZPOS] || as.v[AP_MSZ] || as.v[AP_MOZ])));
+			if (z11 > 0 || own) {          /* 3D stage: perspective camera and/or the image's own matrixtransform */
+				float zp = atl ? as.v[AP_ZPOS] : 0, z = atl ? (1 + as.v[AP_MSZ]) * zp + as.v[AP_MOZ] : 0, f = 1, q = 1;
+				if (z11 > 0) {
+					z = (1 + cs.v[AP_MSZ]) * (z - cs.v[AP_ZPOS]) + cs.v[AP_MOZ];
+					if (z11 - z < 1) { blit_rot = 0; blit_vflip_next = 0; return 0; }        /* at or behind the camera */
+					f = z11 / (z11 - z);
+					if (atl && as.v[AP_ZZOOM] && zp) q = (z11 - zp) / z11;
+				}
+				float kx, dx, ky, dy;
+				stage_axis(0, atl ? &as : NULL, z11 > 0 ? &cs : NULL, q, f, bx - gx, bw, gw, &kx, &dx);
+				stage_axis(1, atl ? &as : NULL, z11 > 0 ? &cs : NULL, q, f, by - gy, bh, gh, &ky, &dy);
+				x0 = gx + kx * (x0 - gx) + dx; y0 = gy + ky * (y0 - gy) + dy; W *= kx; zoom *= kx; zoom_y *= ky;
+				blit_cx = gx + kx * (bx + bw / 2 - gx) + dx; blit_cy = gy + ky * (by + bh / 2 - gy) + dy;
+			}
+			if (cam && !(z11 > 0)) {          /* camera: zoom and move the whole master layer */
 				float cz = cs.v[AP_ZOOM] * cs.v[AP_XZOOM], czy = cs.v[AP_ZOOM] * cs.v[AP_YZOOM];
 				if (cz < 0) cz = -cz; if (czy < 0) czy = -czy;
 				float ox = gx + atl_px(&cs, AP_XPOS) + cs.v[AP_XOFF] - (cs.rel[AP_XANCHOR] ? cs.v[AP_XANCHOR] * gw : cs.v[AP_XANCHOR]) * cz;
@@ -1499,19 +1688,30 @@ static void draw_shown(const Shown *s, unsigned alpha_mul) {
 					x0 = ox + (x0 - ox) * t; y0 = oy + (y0 - oy) * t; break;
 				}
 			}
+			if (probe && (clip || blit_rot != 0)) break;
 			if (clip) {           /* crop: clip to the box (inside the game area) */
 				float cx = x0 + cr[0] * zoom, cy = y0 + cr[1] * zoom_y, cw = cr[2] * zoom * ntx, ch = cr[3] * zoom_y * nty;
 				float x1 = cx + cw < gx + gw ? cx + cw : gx + gw, y1 = cy + ch < gy + gh ? cy + ch : gy + gh;
 				if (cx < gx) cx = gx; if (cy < gy) cy = gy;
-				if (x1 <= cx || y1 <= cy) { blit_rot = 0; blit_vflip_next = 0; return; }
+				if (x1 <= cx || y1 <= cy) { blit_rot = 0; blit_vflip_next = 0; return 0; }
 				sceGuScissor((int)cx, (int)cy, (int)(x1 - cx + .5f), (int)(y1 - cy + .5f)); clipped = 1;
 			}
 		}
 		unsigned a = (unsigned)(pl.alpha * alpha_mul / 1000);
 		if (a > 255) a = 255;
+		if (probe) {              /* fmt 0: a picture without any transparency */
+			if (a < 255) break;
+			if (fr->kind == 1) covers = (fr->color >> 24) == 255;
+			else if (fr->kind == 0 && fr->fmt == 0 && x0 <= gx + .01f && y0 <= gy + .01f && x0 + W >= gx + gw - .01f && y0 + fr->oh * zoom_y >= gy + gh - .01f) {
+				Tex *tx = get_tex(ef);     /* loaded and as big as its picture (not one part of a bigger one) */
+				covers = tx && fr->ox <= 0 && fr->oy <= 0 && fr->ox + tx->w * tx->extra / 1000.f >= fr->ow - .01f && fr->oy + tx->h * tx->extra / 1000.f >= fr->oh - .01f;
+			}
+			if (covers) break;
+			continue;
+		}
 		if (fr->kind == 1) { fill_rect(gx, gy, gw, gh, (fr->color & 0xFFFFFF) | ((((fr->color >> 24) * a) / 255) << 24)); continue; }
 		if (fr->kind == 8) { draw_dyn_text(fr, x0, y0, zoom, a); continue; }
-		if (fr->kind == 9) { s_draw_file(ef, x0, y0, fr->ow * zoom, fr->oh * zoom_y, a << 24 | 0xFFFFFF); continue; }
+		if (fr->kind == 9 || fr->kind == 11) { s_draw_file(ef, x0, y0, fr->ow * zoom, fr->oh * zoom_y, a << 24 | 0xFFFFFF); continue; }
 		if (fr->kind == 5 || fr->kind == 6) {
 			blit_flip = flip;
 			draw_movie_file(ef, x0, y0, zoom, a << 24 | 0xFFFFFF, s->t0);
@@ -1532,15 +1732,29 @@ static void draw_shown(const Shown *s, unsigned alpha_mul) {
 	}
 	blit_rot = 0; blit_vflip_next = 0;
 	if (clipped) { if (gw < SCR_W || gh < SCR_H - 2) sceGuScissor(gx, gy, gw, gh); else sceGuScissor(0, 0, SCR_W, SCR_H); }
+	return covers;
+}
+static int shows_movie(const Shown *s) {     /* a movie runs on (with its sound) while something hides it */
+	const Tag *t = &tags[s->tag];
+	for (int j = 0; j < t->n; j++) if (ent_active(t, s, j)) { int f = ent_file(t->e[j].file); if (f >= 0 && files[f].kind == 5) return 1; }
+	return 0;
 }
 
 static void draw_scene(Shown *s, int n) {
-	int lo = 1 << 30, hi = -(1 << 30);
+	int lo = 1 << 30, hi = -(1 << 30), cl = -(1 << 30), ci = -1;
+	/* what is hidden by the topmost picture that covers the game area (layer cl, place ci) is not drawn: its textures
+	 * can go, a long flipbook would need them all in every frame */
+	for (int L = 1 << 30; n > 1 && ci < 0; ) {
+		int next = -(1 << 30);
+		for (int i = n - 1; i >= 0 && ci < 0; i--) { if (s[i].layer == L) { if (draw_shown(&s[i], 255, 1)) cl = L, ci = i; } else if (s[i].layer < L && s[i].layer > next) next = s[i].layer; }
+		if (next == -(1 << 30)) break;
+		L = next;
+	}
 	if (gw < SCR_W || gh < SCR_H - 2) sceGuScissor(gx, gy, gw, gh);     /* bars stay black */
 	for (int i = 0; i < n; i++) { if (s[i].layer < lo) lo = s[i].layer; if (s[i].layer > hi) hi = s[i].layer; }
 	for (int L = lo; L <= hi; ) {                  /* layers bottom to top, show order within a layer */
 		int next = 1 << 30;
-		for (int i = 0; i < n; i++) { if (s[i].layer == L) draw_shown(&s[i], 255); else if (s[i].layer > L && s[i].layer < next) next = s[i].layer; }
+		for (int i = 0; i < n; i++) { if (s[i].layer == L) { if (L > cl || (L == cl && i >= ci) || shows_movie(&s[i])) draw_shown(&s[i], 255, 0); } else if (s[i].layer > L && s[i].layer < next) next = s[i].layer; }
 		L = next;
 	}
 	sceGuScissor(0, 0, SCR_W, SCR_H);
@@ -1593,9 +1807,10 @@ static int skipping;
  * added later: a shorter prefs.bin loads with their defaults) */
 /* mdef: 1 = written by a player whose mouse default is on (an older prefs.bin's mouse = 0 was only the old default,
  * so it loads as on once; turned off since, it stays off) */
-typedef struct { char magic[4]; int cps, afm, music, sfx, voice, textsize, mouse, mspeed, mdef, cdef; } Prefs;
+/* mdz: the smallest stick dead zone, 0 auto .. 3 (stick_rest.h) */
+typedef struct { char magic[4]; int cps, afm, music, sfx, voice, textsize, mouse, mspeed, mdef, cdef, mdz; } Prefs;
 #define PREFS_V2_SIZE 28
-static Prefs prefs = { "RVP2", -1, 0, 70, 80, 100, 1, 1, 3, 1, 1 };    /* cps -1: the game's own text speed */
+static Prefs prefs = { "RVP2", -1, 0, 70, 80, 100, 1, 1, 3, 1, 1, 0 };    /* cps -1: the game's own text speed */
 /* mouse mode (Preferences > Mouse cursor): the analog stick moves a cursor, Cross clicks what is under it, Circle
  * is the right click. m_active: the stick moved last (the hover drives the focus, the cursor shows); a d-pad Left / Right or L press
  * gives the focus back to the d-pad where there is a focus to move (the cursor hides, as Ren'Py hides the mouse on keyboard use, and waits on the focus: m_focus_pos). Up / Down are the mouse wheel while it shows. Built-in lists
@@ -1642,10 +1857,8 @@ static struct { int c, text; } hist[HIST]; static int nhist, hist_head, hist_scr
 typedef struct { int valid, kind, n, files[16], fi, fo, loop; unsigned t; } MusicReq;
 static MusicReq cur_music, pend_music;
 static int voice_n, voice_files[16];
-static int clip_queue[VN_CLIPS] = { -1, -1, -1 };
 /* for saves (Ren'Py keeps what a channel plays with loop and restarts it on load; the voice of the line being shown
  * plays again on load): the looping file of each sound slot, the current line's voice */
-static int clip_loopf[VN_CLIPS] = { -1, -1, -1 };
 static int line_voice_n, line_voice[16];
 static int expr_str;
 static unsigned char *is_pers; static int pers_dirty;     /* persistent.* variables */
@@ -1945,19 +2158,19 @@ static void set_state(int s) { if (s == ST_RUN && state != ST_RUN && state != ST
 	state = s; state_since = now_ms(); if (s == ST_MENU && code[interact_pc] == OP_MENU) build_menu(interact_pc);
 	if ((debug_flags & 0x80000) && (s == ST_SAY || s == ST_MENU || s == ST_PAUSE || s == ST_TRANS || s == ST_SCREEN || s == ST_INPUT || s == ST_MOVIE || s == ST_TITLE || s == ST_END))
 		lr_printf("step", "st=%d pc=%d n=%d", s, interact_pc, s == ST_MENU ? list.n : 0); }   /* debug: every interaction start (step-synced parity rig maps pc -> file:line) */
-static void interaction(void) { memcpy(prev, shown, sizeof shown); nprev = nshown; }
+static void interaction(void) { if (nshown) memcpy(prev, shown, nshown * sizeof *shown); nprev = nshown; }
 /* debug 0x80000: past a {w}/{p} hold the say goes on in the same state, where Ren'Py starts a new interaction */
 static void step_note(void) { if (debug_flags & 0x80000) lr_printf("step", "st=%d pc=%d n=0", ST_SAY, interact_pc); }
-static void file_path(int f, char *out, int n) { data_path(str[files[f].path], out, n); }
 
 /* ---- audio glue */
+#include "audio_items.c"
 static void apply_volumes(void) { vn_audio_volumes(prefs.music, prefs.sfx, prefs.voice); }
 static void stream_files(int stream, int kind, const int *f, int n, int fi, int fo, int loop) {
 	if ((debug_flags & 16) && stream == VN_VOICE) return;     /* debug: no voice */
 	if ((debug_flags & 32) && stream == VN_MUSIC) return;     /* debug: no music */
-	if (debug_flags & 128) for (int i = 0; i < n; i++) lr_printf("audioreq", "stream=%d kind=%d %s", stream, kind, f[i] >= 0 && f[i] < nfile ? str[files[f[i]].path] : "?");
+	if (debug_flags & 128) for (int i = 0; i < n; i++) lr_printf("audioreq", "stream=%d kind=%d %s", stream, kind, aud_name(f[i]));
 	static char paths[16][200]; const char *pp[16]; int k = 0;
-	for (int i = 0; i < n && k < 16; i++) if (f[i] >= 0 && f[i] < nfile) { file_path(f[i], paths[k], 200); pp[k] = paths[k]; k++; }
+	for (int i = 0; i < n && k < 16; i++) if (aud_ok(f[i])) { aud_path(f[i], paths[k], 200); pp[k] = paths[k]; k++; }
 	if (stream == VN_VOICE && kind != VN_STOP && mem_low()) { lr_tty_line("low memory: voice line skipped", NULL); return; }
 	if (stream == VN_VOICE) { static unsigned nv; if (nv++ < 6) lr_printf("voicereq", "kind=%d n=%d k=%d %s", kind, n, k, k ? pp[0] : "-"); }
 	vn_stream_request(stream, k ? kind : VN_STOP, pp, k, fi, fo, loop);
@@ -1987,23 +2200,6 @@ static void music_pending_tick(void) {
 		pend_music.fo = pend_music.fo < 300 ? pend_music.fo : 300;
 		pend_music.valid = 0; music_do(&pend_music);
 	}
-}
-
-static short *clip_pcm[VN_CLIPS]; static int clip_file[VN_CLIPS] = { -1, -1, -1 }, clip_frames[VN_CLIPS];
-static void sound_play(int ch, int f, int loop) {
-	if (f < 0 || f >= nfile || skipping) return;
-	if (ch < 0 || ch >= VN_CLIPS) ch = 0;
-	if (debug_flags & 128) lr_printf("clipreq", "slot=%d loop=%d %s", ch, loop, str[files[f].path]);
-	vn_clip_stop(ch);
-	if (clip_file[ch] != f) {
-		sceKernelDelayThread(25000);            /* let the output thread drop the old clip */
-		free(clip_pcm[ch]); clip_pcm[ch] = NULL; clip_file[ch] = -1;
-		char path[320]; file_path(f, path, sizeof path);
-		int len; clip_pcm[ch] = (short *)slurp(path, &len);
-		if (clip_pcm[ch]) { clip_file[ch] = f; clip_frames[ch] = len / 2; }
-	}
-	if (clip_pcm[ch]) vn_clip_play(ch, clip_pcm[ch], clip_frames[ch], files[f].fmt ? 2 : 1, loop);
-	mem_sample();
 }
 
 /* ---- say */
@@ -2249,8 +2445,32 @@ static void draw_input(void) {
 	          : "X type  O del  /\\ space  START confirm", NULL, 0xFFB0B0B0, 0);
 }
 
+/* shown again without an at list, as another variant. A transform keeps running, what it sets holds (own_base has the rest). But a Position()
+ * (posn) was part of the picture before: the new one's own place holds, what it leaves unset stays; and one without its own stays where the
+ * variant before it (old: that one's own place) was */
+static int place_of(const Place *pl);
+static void own_keep(Shown *s, const OwnP *old) {
+	const OwnP *o = own_of(s); if (s->place == -1 ? !old || old == o : !o || !s->posn) return;
+	if (o && o->set == 15) { s->place = -1; return; }
+	Place pl = { SCR_W / 2, 500, SCR_H - 1, 1000, 1000, 1000 };
+	int fi = ent_file(tags[s->tag].e[s->attr[0]].file); float ow = fi >= 0 && files[fi].ow ? files[fi].ow : 1, oh = fi >= 0 && files[fi].oh ? files[fi].oh : 1;
+	if (s->place >= 0 && s->place < nplace) pl = places[s->place];
+	else if (s->place < -1) {
+		AtlState as; atl_base_cur = atl_base_of(s->tag, s->layer); atl_eval(-2 - s->place, s->t0, ow, oh, &as); const float *v = as.v;
+		pl.x = (short)lrintf(gx + atl_px(&as, AP_XPOS) + v[AP_XOFF]); pl.y = (short)lrintf(gy + atl_px(&as, AP_YPOS) + v[AP_YOFF]);
+		pl.xa = (short)((as.rel[AP_XANCHOR] ? v[AP_XANCHOR] : v[AP_XANCHOR] / ow) * 1000); pl.ya = (short)((as.rel[AP_YANCHOR] ? v[AP_YANCHOR] : v[AP_YANCHOR] / oh) * 1000);
+	}
+	for (int k = s->place == -1 ? 0 : 1; k < 2; k++) {        /* what was, then the new picture's own */
+		const OwnP *q = k ? o : old; if (!q) continue;
+		if (q->set & 1) pl.x = (short)lrintf(gx + (q->rel & 1 ? q->v[0] * gw : q->v[0]));
+		if (q->set & 2) pl.y = (short)lrintf(gy + (q->rel & 2 ? q->v[1] * gh : q->v[1]));
+		if (q->set & 4) pl.xa = (short)((q->rel & 4 ? q->v[2] : q->v[2] / ow) * 1000);
+		if (q->set & 8) pl.ya = (short)((q->rel & 8 ? q->v[3] : q->v[3] / oh) * 1000);
+	}
+	s->place = place_of(&pl); s->posn = 1;
+}
 /* OP_SHOW with a new ATL program: the image's current state becomes the program's starting point */
-static void atl_inherit(int tag, int place, int layer) {
+static void atl_inherit(int tag, int place, int layer, int newdef) {
 	AtlBase *b = atl_base_of(tag, layer);
 	int i = find_shown(shown, nshown, tag, layer);
 	if (place >= -1) return;                          /* a static place / no transform: kept as before */
@@ -2258,7 +2478,11 @@ static void atl_inherit(int tag, int place, int layer) {
 	if (i < 0) {      /* newly shown with a transform: Ren'Py applies no default transform to it (scenelists.add), so what
 	                     the program doesn't set is 0 (the image's top-left at the top-left), zoom/alpha 1 */
 		nb.v[AP_ZOOM] = nb.v[AP_XZOOM] = nb.v[AP_YZOOM] = nb.v[AP_ALPHA] = 1.f;
-		if (!b) for (int k = 0; k < MAXSHOW; k++) if (!atl_base[k].valid) { b = &atl_base[k]; break; }
+		if (newdef) {      /* at Position(...): no transform, Ren'Py puts the default one around it */
+			nb.v[AP_XPOS] = nb.v[AP_XANCHOR] = .5f; nb.v[AP_YPOS] = nb.v[AP_YANCHOR] = 1.f;
+			nb.rel[AP_XPOS] = nb.rel[AP_YPOS] = nb.rel[AP_XANCHOR] = nb.rel[AP_YANCHOR] = 1;
+		}
+		if (!b) b = atl_base_new();
 		if (b) *b = nb;
 		return;
 	}
@@ -2272,8 +2496,9 @@ static void atl_inherit(int tag, int place, int layer) {
 		nb.v[AP_XPOS] = pl.x - gx; nb.v[AP_YPOS] = pl.y - gy; nb.v[AP_XANCHOR] = pl.xa / 1000.f; nb.v[AP_YANCHOR] = pl.ya / 1000.f;
 		nb.rel[AP_XANCHOR] = nb.rel[AP_YANCHOR] = 1;
 		nb.v[AP_ZOOM] = (pl.zoom < 0 ? -pl.zoom : pl.zoom) / 1000.f; nb.v[AP_XZOOM] = pl.zoom < 0 ? -1 : 1; nb.v[AP_YZOOM] = 1; nb.v[AP_ALPHA] = pl.alpha / 1000.f;
+		const OwnP *o = s->place == -1 ? own_of(s) : NULL; if (o) own_into(&nb, o);
 	}
-	if (!b) for (int k = 0; k < MAXSHOW; k++) if (!atl_base[k].valid) { b = &atl_base[k]; break; }
+	if (!b) b = atl_base_new();
 	if (b) *b = nb;
 }
 static void run(void) {
@@ -2306,16 +2531,22 @@ static void run(void) {
 			}
 			interact_pc = pc; pc += 4 + na; interaction(); start_say(c[1], c[2]);
 			return; }
-		case OP_SHOW: {          /* layer word: layer (signed 16 bits) + (tag it goes behind + 1) << 16 */
-			int lay = (short)(c[3] & 0xFFFF), bt = ((c[3] - lay) >> 16) - 1;
-			atl_inherit(c[1], c[2], lay); show_image(c[1], c[2], lay, c[4], &c[5], 0);
+		case OP_SHOW: {          /* layer word: layer (signed 16 bits) + (tag it goes behind + 1) << 16 + 1 << 30: see atl_inherit's newdef */
+			int lay = (short)(c[3] & 0xFFFF), bt = ((c[3] - lay) >> 16) - 1, newdef = bt >= 0x3FFF;
+			if (newdef) bt -= 0x4000;
+			int was = find_shown(shown, nshown, c[1], lay) >= 0;
+			atl_inherit(c[1], c[2], lay, newdef); show_image(c[1], c[2], lay, c[4], &c[5], 0);
+			{ int i = find_shown(shown, nshown, c[1], lay);
+			  if (i >= 0 && c[2] != -1) shown[i].posn = newdef;
+			  /* zorder: given, else kept (config.preserve_zorder) / 0 */
+			  if (i >= 0) zorder_place(i, show_z_set ? show_z : shown[i].z, !was); show_z_set = 0; }
 			if (bt >= 0) {                                   /* show x behind y: drawn just below y */
 				int i = find_shown(shown, nshown, c[1], lay), j = find_shown(shown, nshown, bt, lay);
-				if (i > j && j >= 0) { Shown t = shown[i]; memmove(&shown[j + 1], &shown[j], (i - j) * sizeof(Shown)); shown[j] = t; }
+				if (i > j && j >= 0 && shown[i].z == shown[j].z) { Shown t = shown[i];   /* (Ren'Py: behind only among the same zorder) */ memmove(&shown[j + 1], &shown[j], (i - j) * sizeof(Shown)); shown[j] = t; }
 			}
 			pc += 5 + c[4]; break; }
 		case OP_SCENE: { int k = 0; for (int i = 0; i < nshown; i++) if (shown[i].layer != c[1]) shown[k++] = shown[i]; nshown = k; pc += 2; scr_scene(c[1]);
-			for (int i = 0; i < MAXSHOW; i++) if (atl_base[i].layer == c[1]) atl_base[i].valid = 0;
+			for (int i = 0; i < natl_base; i++) if (atl_base[i].layer == c[1]) atl_base[i].valid = 0;
 			break; }
 		case OP_HIDE: { AtlBase *b = atl_base_of(c[1], c[2]); if (b) b->valid = 0; }
 			{ int i = find_shown(shown, nshown, c[1], c[2]); if (i >= 0) { memmove(&shown[i], &shown[i + 1], (nshown - i - 1) * sizeof(Shown)); nshown--; } pc += 3; break; }
@@ -2325,19 +2556,16 @@ static void run(void) {
 			if (c[1] && c[1] != 3 && !skipping) { start_trans(c[1], c[2], c[3], c[4]); return; }
 			interaction(); break;
 		case OP_PLAY: case OP_QUEUE: {
-			int ch = c[1], n = c[5]; const int *f = &c[6];
+			int ch = c[1], f[16], n = aud_items(&c[6], c[5], ch, f, 16);
 			if (ch == 0) music_request(c[0] == OP_QUEUE ? VN_QUEUE : VN_PLAY, f, n, c[2], c[3], c[4]);
-			else if (ch == 2) { voice_n = n > 16 ? 16 : n; memcpy(voice_files, f, voice_n * 4); }
-			else if (n) {
-				int slot = ch == 1 ? 0 : ch == 3 ? 1 : 2;
-				if (c[0] == OP_QUEUE && vn_clip_busy(slot)) clip_queue[slot] = f[0];
-				else { sound_play(slot, f[0], c[4]); clip_loopf[slot] = c[4] ? f[0] : -1; }
-			}
-			pc += 6 + n; break; }
+			else if (ch == 2) { voice_n = n; memcpy(voice_files, f, n * 4); }
+			else if (c[0] == OP_QUEUE) clips_queue(aud_slot(ch), f, n, c[4]);
+			else clips_play(aud_slot(ch), f, n, c[4]);
+			pc += 6 + c[5]; break; }
 		case OP_STOP:
 			if (c[1] == 0) music_request(VN_STOP, NULL, 0, 0, c[2], 0);
 			else if (c[1] == 2) vn_stream_request(VN_VOICE, VN_STOP, NULL, 0, 0, 0, 0);
-			else { int slot = c[1] == 1 ? 0 : c[1] == 3 ? 1 : 2; vn_clip_stop(slot); clip_queue[slot] = -1; clip_loopf[slot] = -1; }
+			else clips_stop(aud_slot(c[1]));
 			pc += 3; break;
 		case OP_PAUSE: {
 			int ms = c[1];
@@ -2362,6 +2590,7 @@ static void run(void) {
 			if (script_fmt < 4 && (expr_str == 2 || expr_str == 3)) vars[c[1]] = h_copy(expr_id, expr_str);   /* format 3: lists are copied on assignment */
 			else vars[c[1]] = expr_id;
 			var_str[c[1]] = expr_str; if (is_pers && is_pers[c[1]]) pers_dirty = 1; } pc += 3; break;
+		case OP_ZORDER: show_z = c[1]; show_z_set = 1; pc += 2; break;
 		case OP_NVLCLEAR: nvl_n = 0; if (nvl_dvar >= 0 && nvl_dvar < nvar) { vars[nvl_dvar] = h_new(VT_LIST, -1, 0); var_str[nvl_dvar] = VT_LIST; } pc += 1; break;   /* (an NVL menu right after shows no old lines) */
 		case OP_EVAL: eval(c[1]); pc += 2; break;                  /* a call statement: obj.method(...), f(...) */
 		case OP_SETL: eval(c[2]); if (fr_base + c[1] < FR_MAX) { fr_v[fr_base + c[1]] = expr_id; fr_f[fr_base + c[1]] = (unsigned char)expr_str; } pc += 3; break;
@@ -2380,7 +2609,7 @@ static void run(void) {
 		case OP_LOG: { char b[240]; int f, v = c[1] >= 0 ? eval_v(c[1], &f) : 0; v_repr(v, c[1] >= 0 ? f : 1, b, sizeof b, 0);
 			if (debug_flags & 4096) lr_printf("py", "%s (%u us, calls %u, gc %d/%u us)", b, now_us(), py_calls, hp_gcs, hp_gc_us); else if (lq_ok(&lq_py, lq_hash(b))) lr_printf("py", "%s", b);
 			pc += 2; break; }
-		case OP_CAMERA: cam_prog = c[1]; cam_t0 = now_ms(); pc += 2; break;
+		case OP_CAMERA: cam_set(c[1]); pc += 2; break;
 		case OP_INPUT: interact_pc = pc; interaction(); input_begin(c); set_state(ST_INPUT); return;
 		case OP_JUMPV: {             /* JUMPV expr call: label named by a string expression */
 			int r = eval(c[1]), t = expr_str == 1 ? label_by_name(str[r >= 0 && r < nstr ? r : nstr]) : -1;
@@ -2415,9 +2644,11 @@ static int preload_scan(int p) {
 				if (t->layered) { want = e->attr < 0 || e->dflt; for (int k = 0; k < c[4]; k++) if (c[5 + k] == e->attr) want = 1; }
 				else if (c[4] && !strcmp(str[e->attr], str[c[5]])) want = 1;
 				else if (!c[4] && j == 0) want = 1;
-				if (!want || files[e->file].kind != 0 || find_tex(e->file) || loader_busy(e->file) >= 0) continue;
-				if (lq_sema < 0) { load_tex(e->file, 1); return 0; }      /* no loader: one synchronous load per frame */
-				if (!loader_request(e->file)) return 0;
+				int ef = e->file;
+				if (ef >= 0 && ef < nfile && files[ef].kind == 9) { int g = grp_of(ef); if (g >= 0 && grp_n[g] == 1) ef = grp_kids[g][0].f; }   /* a shifted layer (offset): its picture */
+				if (!want || ef < 0 || ef >= nfile || files[ef].kind != 0 || find_tex(ef) || loader_busy(ef) >= 0) continue;
+				if (lq_sema < 0) { load_tex(ef, 1); return 0; }      /* no loader: one synchronous load per frame */
+				if (!loader_request(ef)) return 0;
 			}
 			break; }
 		case OP_RETURN: return 1;
@@ -2429,6 +2660,7 @@ static int preload_scan(int p) {
 		case OP_PAUSE: len = 2; break;
 		case OP_SET: len = 3; break;
 		case OP_NVLCLEAR: len = 1; break;
+		case OP_ZORDER: len = 2; break;
 		case OP_CAMERA: len = 2; break;
 		case OP_INPUT: len = 6; break;
 		case OP_MOVIE: len = 4; break;
@@ -2459,7 +2691,9 @@ static void preload_tick(void) {
  * ATL programs by content, music by file name. persistent.* stays in persistent.bin and is never loaded from a
  * save. RVS3 saves (players before 2026-12-04) still load when the script is byte-identical. */
 #define SAVE_VERSION 5        /* 5: object table before the variables (pyobj.c); 4 still loads */
-typedef struct { char magic[4]; unsigned script_bytes; int pc, sp, stack[64], nshown; Shown shown[MAXSHOW]; MusicReq music; int nvar; char where[48]; unsigned when; } SaveHdr3;
+typedef struct { int tag, place, layer, nattr; int attr[8]; unsigned t0; } Shown3;   /* Shown as RVS3 saves hold it (MAXATTR was 8) */
+#define SHOW3 16              /* pictures an RVS3 save holds (part of its layout) */
+typedef struct { char magic[4]; unsigned script_bytes; int pc, sp, stack[64], nshown; Shown3 shown[SHOW3]; MusicReq music; int nvar; char where[48]; unsigned when; } SaveHdr3;
 typedef struct { char magic[4]; unsigned version, when, script_bytes, fp; int off, op; char where[96]; } SaveHdr;
 static char scr_rs_name[16][48]; static int scr_rs_layer[16], scr_rs_n;     /* SCR1 of the save being loaded */
 enum { SV_EMPTY, SV_OK, SV_OLDER, SV_GONE, SV_OLDFMT, SV_BAD };
@@ -2597,7 +2831,7 @@ static int save_game(int slot) {
 	bput_i(&o, nprev);
 	for (int i = 0; i < nprev; i++) {
 		const Shown *s = &prev[i]; const Tag *t = &tags[s->tag];
-		bput_s(&o, str[t->name]); bput_i(&o, s->layer);
+		bput_s(&o, str[t->name]); bput_i(&o, s->layer + s->z * 65536);   /* zorder in the high half (0: as before) */
 		if (s->place >= 0 && s->place < nplace) { bput_c(&o, 1); bput(&o, &places[s->place], sizeof(Place)); }
 		else if (s->place < -1 && -2 - s->place < natl) {
 			int prog = -2 - s->place, pl = natl - prog < 16 ? natl - prog : 16;
@@ -2613,7 +2847,7 @@ static int save_game(int slot) {
 	}
 	const MusicReq *m = pend_music.valid ? &pend_music : &cur_music;
 	bput_i(&o, m->valid); bput_i(&o, m->kind); bput_i(&o, m->n);
-	for (int k = 0; k < m->n && k < 16; k++) bput_s(&o, m->files[k] >= 0 && m->files[k] < nfile ? str[files[m->files[k]].path] : "");
+	for (int k = 0; k < m->n && k < 16; k++) bput_s(&o, aud_name(m->files[k]));
 	bput_i(&o, m->fi); bput_i(&o, m->fo); bput_i(&o, m->loop);
 	int nv = 0; for (int i = 0; i < nvar; i++) if (!(is_pers && is_pers[i])) nv++;
 	if (!gx_begin()) o.err = 1;
@@ -2629,11 +2863,10 @@ static int save_game(int slot) {
 	/* AUD1 (optional trailer): looping sound slots + the shown line's voice, by file name */
 	bput(&o, "AUD1", 4); bput_i(&o, VN_CLIPS);
 	for (int k = 0; k < VN_CLIPS; k++) {
-		int f = clip_loopf[k], on = f >= 0 && f < nfile && clip_file[k] == f && vn_clip_busy(k);
-		bput_s(&o, on ? str[files[f].path] : "");
+		bput_s(&o, aud_name(clips_saved(k)));
 	}
 	bput_i(&o, line_voice_n);
-	for (int k = 0; k < line_voice_n; k++) bput_s(&o, line_voice[k] >= 0 && line_voice[k] < nfile ? str[files[line_voice[k]].path] : "");
+	for (int k = 0; k < line_voice_n; k++) bput_s(&o, aud_name(line_voice[k]));
 	/* SCR1 (optional trailer): the screens shown with `show screen` (Ren'Py saves them; a chat over the story) */
 	{ const char *sn[16]; int sl[16], ns = scr_saved_list(sn, sl, 16);
 	  bput(&o, "SCR1", 4); bput_i(&o, ns); for (int k = 0; k < ns; k++) { bput_s(&o, sn[k]); bput_i(&o, sl[k]); } }
@@ -2769,18 +3002,13 @@ static int place_of(const Place *pl) {
 	if (!np) return -1;
 	places = np; places[nplace] = *pl; return nplace++;
 }
-static int file_by_path(const char *pth) {      /* a saved file name -> file index in this build (-1) */
-	int sid = sx_find(pth);
-	if (sid >= 0) for (int q = 0; q < nfile; q++) if (files[q].path == sid) return q;
-	return -1;
-}
 /* older = 1: the player agreed to continue from the start of the changed scene */
 static int load_game(int slot, int older) {
 	char p[320]; int len; save_path(slot, p, sizeof p);
 	unsigned char *b = slurp(p, &len);
 	if (!b) return SV_EMPTY;
 	unsigned t0 = now_us();
-	int st = SV_BAD, newpc = 0, nsp = 0, nstack[64], nsh = 0, miss = 0; Shown nshw[MAXSHOW]; MusicReq mus; memset(&mus, 0, sizeof mus);
+	int st = SV_BAD, newpc = 0, nsp = 0, nstack[64], nsh = 0, miss = 0; MusicReq mus; memset(&mus, 0, sizeof mus);
 	int mus_raw[3] = { 0, 0, 0 }, has_aud = 0, aud_loop[VN_CLIPS] = { -1, -1, -1 }, aud_vn = 0, aud_voice[16];
 	char where[96] = "?";
 	if (len >= (int)sizeof(SaveHdr3) && !memcmp(b, "RVS3", 4)) {
@@ -2788,7 +3016,12 @@ static int load_game(int slot, int older) {
 		if (h3.script_bytes != script_bytes || h3.nvar != nvar) { free(b); return SV_OLDFMT; }
 		if (load_game3(b, len, &h3) < 0) { free(b); return SV_BAD; }
 		st = SV_OK; newpc = h3.pc; nsp = h3.sp < 0 || h3.sp > 64 ? 0 : h3.sp; memcpy(nstack, h3.stack, sizeof nstack);
-		nsh = h3.nshown < 0 || h3.nshown > MAXSHOW ? 0 : h3.nshown; memcpy(nshw, h3.shown, sizeof nshw); mus = h3.music;
+		nsh = h3.nshown < 0 || h3.nshown > SHOW3 || !shown_grow(h3.nshown) ? 0 : h3.nshown; mus = h3.music;
+		for (int i = 0; i < nsh; i++) {
+			const Shown3 *o = &h3.shown[i]; Shown *s = &shown[i]; memset(s, 0, sizeof *s);
+			s->tag = o->tag; s->place = o->place; s->layer = o->layer; s->t0 = o->t0;
+			s->nattr = o->nattr < 0 ? 0 : o->nattr > 8 ? 8 : o->nattr; memcpy(s->attr, o->attr, sizeof o->attr);
+		}
 		memcpy(where, h3.where, 48); where[47] = 0;
 	} else if (len >= (int)sizeof(SaveHdr) && !memcmp(b, "RVS4", 4)) {
 		SaveHdr h; memcpy(&h, b, sizeof h); h.where[sizeof h.where - 1] = 0; snprintf(where, sizeof where, "%s", h.where);
@@ -2815,7 +3048,8 @@ static int load_game(int slot, int older) {
 		for (int i = 0; i < n && !r.bad; i++) {
 			const char *tn = rd_s(&r); int tid = -1;
 			for (int k = 0; k < ntag; k++) if (!strcmp(str[tags[k].name], tn)) { tid = k; break; }
-			Shown s; memset(&s, 0, sizeof s); s.tag = tid; s.layer = rd_i(&r); s.place = -1;
+			Shown s; memset(&s, 0, sizeof s); s.tag = tid; s.place = -1;
+			{ int lw = rd_i(&r); s.layer = (short)(lw & 0xFFFF); s.z = (lw - s.layer) >> 16; }   /* layer + zorder << 16 */
 			int pk = rd_c(&r);
 			if (pk == 1) { Place pl; if (r.p + sizeof pl <= r.e) { memcpy(&pl, r.p, sizeof pl); r.p += sizeof pl; s.place = place_of(&pl); } else r.bad = 1; }
 			else if (pk == 2) {
@@ -2835,12 +3069,17 @@ static int load_game(int slot, int older) {
 				if (s.nattr < MAXATTR) s.attr[s.nattr++] = sid;
 			}
 			if (tid < 0) { miss++; continue; }
-			if (nsh < MAXSHOW) nshw[nsh++] = s;
+			if (s.layer) {                                    /* saved with other layer numbers (an earlier conversion): no `scene` would ever clear it */
+				int known = 0, own = 0;
+				for (int k = ntlay - 1; k >= 0; k--) { if (tlay[k][1] == s.layer) known = 1; if (tlay[k][0] == tid) own = tlay[k][1]; }
+				if (!known && own) s.layer = own;
+			}
+			if (shown_grow(nsh + 1)) shown[nsh++] = s;
 		}
+		aud_old_open(h.script_bytes);
 		mus.valid = rd_i(&r); mus.kind = rd_i(&r); n = rd_i(&r); mus.n = 0; mus_raw[0] = mus.valid; mus_raw[1] = mus.kind; mus_raw[2] = n;
 		for (int k = 0; k < n && !r.bad; k++) {
-			int sid = sx_find(rd_s(&r)), fi = -1;
-			if (sid >= 0) for (int q = 0; q < nfile; q++) if (files[q].path == sid && files[q].kind >= 2 && files[q].kind <= 4) { fi = q; break; }
+			int fi = aud_by_path(rd_s(&r));
 			if (fi >= 0 && mus.n < 16) mus.files[mus.n++] = fi; else miss++;
 		}
 		mus.fi = rd_i(&r); mus.fo = rd_i(&r); mus.loop = rd_i(&r); if (!mus.n) mus.valid = 0;
@@ -2873,20 +3112,21 @@ static int load_game(int slot, int older) {
 		if (!r.bad && r.p + 4 <= r.e && !memcmp(r.p, "AUD1", 4)) {      /* saves before 2026-12-05 end here: audio as before */
 			r.p += 4; has_aud = 1;
 			int nc = rd_i(&r);
-			for (int k = 0; k < nc && !r.bad; k++) { const char *pth = rd_s(&r); int fi = pth[0] ? file_by_path(pth) : -1; if (k < VN_CLIPS) aud_loop[k] = fi; if (pth[0] && fi < 0) miss++; }
+			for (int k = 0; k < nc && !r.bad; k++) { const char *pth = rd_s(&r); int fi = pth[0] ? aud_by_path(pth) : -1; if (k < VN_CLIPS) aud_loop[k] = fi; if (pth[0] && fi < 0) miss++; }
 			int nvo = rd_i(&r);
-			for (int k = 0; k < nvo && !r.bad; k++) { int fi = file_by_path(rd_s(&r)); if (fi >= 0 && aud_vn < 16) aud_voice[aud_vn++] = fi; }
+			for (int k = 0; k < nvo && !r.bad; k++) { int fi = aud_by_path(rd_s(&r)); if (fi >= 0 && aud_vn < 16) aud_voice[aud_vn++] = fi; }
 			if (!r.bad && r.p + 4 <= r.e && !memcmp(r.p, "SCR1", 4)) {
 				r.p += 4; int ns = rd_i(&r);
 				for (int k = 0; k < ns && !r.bad; k++) { const char *nm = rd_s(&r); int ly = rd_i(&r); if (k < 16 && !r.bad) { snprintf(scr_rs_name[k], sizeof scr_rs_name[k], "%s", nm); scr_rs_layer[k] = ly; scr_rs_n = k + 1; } }
 			}
 		}
-		free(sx_tab); sx_tab = NULL;
+		free(sx_tab); sx_tab = NULL; aud_old_close();
 		if (r.bad) lr_printf("warn", "save %d: truncated", slot);
 	} else { free(b); return SV_BAD; }
 	free(b);
-	vm_frames_clear(); in_focus = in_focus_f = 0; pc = newpc; sp = nsp; memcpy(stack, nstack, sizeof stack); nshown = nsh; memcpy(shown, nshw, sizeof shown); memset(atl_base, 0, sizeof atl_base);
-	for (int i = 0; i < nshown && i < MAXSHOW; i++) shown[i].t0 = now_ms();     /* animations restart */
+	vm_frames_clear(); in_focus = in_focus_f = 0; pc = newpc; sp = nsp; memcpy(stack, nstack, sizeof stack); nshown = nsh; atl_base_clear();
+	for (int i = 0; i < nshown; i++) own_base(&shown[i]);
+	for (int i = 0; i < nshown; i++) shown[i].t0 = now_ms();     /* animations restart */
 	nprev = 0; pend_music.valid = 0; voice_n = 0; box_hidden = 0; cut_file = -1; nvl_n = 0; scr_reset(); say_char = say_text = -1; say_keep = 0;
 	for (int k = 0; k < scr_rs_n; k++) scr_restore(scr_rs_name[k], scr_rs_layer[k]);
 	if (scr_rs_n) lr_printf("load", "screens restored: %d", scr_rs_n);
@@ -2896,11 +3136,11 @@ static int load_game(int slot, int older) {
 	else music_request(VN_STOP, NULL, 0, 0, 300, 0);
 	/* movies restart on load (Ren'Py: displayables are rebuilt), with their audio; the sounds of the game left
 	 * stop, the saved looping ones start again; the voice of the line the save shows plays again */
-	if (movie_active >= 0) { vn_movie_stop(); if (movie_clip) vn_clip_stop(2); movie_clip = 0; movie_active = -1; }
-	for (int k = 0; k < VN_CLIPS; k++) { vn_clip_stop(k); clip_queue[k] = -1; clip_loopf[k] = -1; }
+	if (movie_active >= 0) { vn_movie_stop(); if (movie_clip) clips_stop(2); movie_clip = 0; movie_active = -1; }
+	for (int k = 0; k < VN_CLIPS; k++) clips_stop(k);
 	line_voice_n = 0;
 	if (has_aud) {
-		for (int k = 0; k < VN_CLIPS; k++) if (aud_loop[k] >= 0) { sound_play(k, aud_loop[k], 1); clip_loopf[k] = aud_loop[k]; }
+		for (int k = 0; k < VN_CLIPS; k++) if (aud_loop[k] >= 0) clips_play(k, &aud_loop[k], 1, 1);
 		if (aud_vn && pc >= 0 && pc < ncode && code[pc] == OP_SAY) { voice_n = aud_vn; memcpy(voice_files, aud_voice, aud_vn * 4); }
 	}
 	lr_printf("load", "audio: music=%d (saved valid=%d kind=%d n=%d) loops=%d,%d,%d voice=%d%s", mus.valid ? mus.n : 0, mus_raw[0], mus_raw[1], mus_raw[2], aud_loop[0], aud_loop[1], aud_loop[2], voice_n, has_aud ? "" : " (no audio record)");
@@ -2914,11 +3154,12 @@ static int load_game(int slot, int older) {
 static void prefs_load(void) {
 	char p[320]; int l; snprintf(p, sizeof p, "%s/prefs.bin", save_dir);
 	unsigned char *b = slurp(p, &l);
-	if (b && l >= PREFS_V2_SIZE && l <= (int)sizeof(Prefs) && !memcmp(b, "RVP2", 4)) { prefs.cdef = prefs.mdef = 0; memcpy(&prefs, b, l); }
+	if (b && l >= PREFS_V2_SIZE && l <= (int)sizeof(Prefs) && !memcmp(b, "RVP2", 4)) { prefs.cdef = prefs.mdef = prefs.mdz = 0; memcpy(&prefs, b, l); }
 	free(b);
 	if (prefs.mdef != 1) { prefs.mouse = 1; prefs.mdef = 1; }      /* (mouse mode on by default) */
 	if (prefs.cdef != 1) { if (prefs.cps == 60) prefs.cps = -1; prefs.cdef = 1; }  /* the old fixed 60 cps default -> the game's own speed */
 	prefs.mouse = prefs.mouse ? 1 : 0; if (prefs.mspeed < 1 || prefs.mspeed > 5) prefs.mspeed = 3;
+	if (prefs.mdz < 0 || prefs.mdz > 3) prefs.mdz = 0;
 	apply_volumes();
 }
 static int prefs_dirty; static unsigned prefs_after;   /* prefs_after: a deferred prefs write waits until then */
@@ -2979,7 +3220,7 @@ static void open_title(void) {
 static void open_title_now(void) {
 	title_list();
 	nshown = 0; nprev = 0; pend_music.valid = 0; cut_file = -1; line_voice_n = 0;
-	for (int k = 0; k < VN_CLIPS; k++) { vn_clip_stop(k); clip_queue[k] = -1; clip_loopf[k] = -1; }
+	for (int k = 0; k < VN_CLIPS; k++) clips_stop(k);
 	vn_stream_request(VN_VOICE, VN_STOP, NULL, 0, 0, 0, 0);
 	if (mm_music >= 0) music_request(VN_PLAY, &mm_music, 1, 500, 500, 1); else music_request(VN_STOP, NULL, 0, 0, 500, 0);
 	set_state(ST_TITLE);
@@ -3039,7 +3280,11 @@ static void prefs_fill(void) {
 	snprintf(t, sizeof t, "Voice volume:  < %d%% >", prefs.voice); list_add(t, 5);
 	if (nfvar) { static const char *const tsn[3] = { "Small", "Normal", "Large" }; snprintf(t, sizeof t, "Text size:  < %s >", tsn[prefs.textsize % 3]); list_add(t, 7); }
 	snprintf(t, sizeof t, "Mouse cursor (stick):  < %s >", prefs.mouse ? "On" : "Off"); list_add(t, 8);
-	if (prefs.mouse) { snprintf(t, sizeof t, "Cursor speed:  < %d >", prefs.mspeed); list_add(t, 9); }
+	if (prefs.mouse) {
+		static const char *const dzn[4] = { "Auto", "Medium", "Large", "Largest" };      /* (a worn stick that still moves the cursor) */
+		snprintf(t, sizeof t, "Cursor speed:  < %d >", prefs.mspeed); list_add(t, 9);
+		snprintf(t, sizeof t, "Stick dead zone:  < %s >", dzn[prefs.mdz & 3]); list_add(t, 10);
+	}
 	list_add("Back", 0);
 	list.sel = sel;
 }
@@ -3052,6 +3297,7 @@ static void prefs_change(int v, int d) {
 	else if (v == 7) { prefs.textsize = (prefs.textsize + 3 + d) % 3; apply_text_size(); }
 	else if (v == 8) { prefs.mouse = !prefs.mouse; m_active = prefs.mouse; m_warp = prefs.mouse; mouse_changed(0); }
 	else if (v == 9) prefs.mspeed = 1 + (prefs.mspeed - 1 + 5 + d) % 5;
+	else if (v == 10) prefs.mdz = (prefs.mdz + 4 + d) % 4;
 	apply_volumes(); prefs_fill();
 }
 static void go_back(void) {
@@ -3094,6 +3340,7 @@ static void end_trans(void) {
 }
 
 /* ------------------------------------------------------------------------------------------------ render */
+#include "particles.c"
 #include "skin.c"
 static int box_lines_unused;    /* say box height in lines (menus: just what the caption needs) */
 /* say box geometry: top y and height for box_lines lines (the game's textbox grows when our text needs more room) */
@@ -3133,14 +3380,30 @@ static void draw_box_bg(int by, int bh) {
 	if (skin.layout && skin.textbox < 0) return;          /* the game's say window has no background */
 	if (skin.textbox >= 0) {
 		FileRec *f = &files[skin.textbox]; float w = f->ow;
-		draw_image_box(skin.textbox, gx + (gw - w) / 2, by, w, bh, 0xFFFFFFFF);
+		float h = bh, y = by;
+		if (skin.tb_ph > 0 && skin.tb_h > 0) {
+			if (skin.tb_ph < skin.tb_h) h = (float)skin.tb_ph * bh / skin.tb_h;          /* lower than the window: grows with it (our text is bigger) */
+			else if (skin.tb_ph > bh) h = skin.tb_ph;                                    /* higher: covers the text already */
+			y += (bh - h) * skin.tb_pya / 1000;
+		}
+		draw_image_box(skin.textbox, gx + (skin.tb_px == -99999 ? (gw - w) / 2 : skin.tb_px), y, w, h, 0xFFFFFFFF);
 	} else fill_rect(0, by, SCR_W, bh, 0xC8180E0E);
+}
+/* The window grew for our bigger text but its picture did not (draw_box_bg): text of n lines starts lower, up to where the game has
+ * it, so a short line stands on the picture and not above it. -> how much lower than the grown window's top */
+static int box_slack(int n, int font) {
+	int bh = box_h();
+	if (!skin.layout || skin.textbox < 0 || skin.tb_h <= 0 || skin.tb_ph < skin.tb_h || bh <= skin.tb_h) return 0;
+	int free_ = bh - skin.dlg_y - 4 - n * LH(font), most = (bh - skin.tb_h) * skin.tb_ya / 1000;
+	return free_ <= 0 ? 0 : free_ < most ? free_ : most;
 }
 static void draw_box_str(int c, const char *t) {
 	int bh = box_h(), by = box_top();
 	draw_box_bg(by, bh);
 	SayCol k = say_col(-1, by);
 	const char *a[MAXLINES], *b[MAXLINES]; int n = wrap(k.font, t, k.w, a, b);
+	if (n > box_lines) n = box_lines;
+	k.y += skin.layout && skin.dlg_ya > 0 ? (bh - n * LH(k.font)) * skin.dlg_ya / 1000 : box_slack(n, k.font);
 	for (int i = 0; i < box_lines && i < n; i++) draw_line(k.font, col_x(&k, a[i], b[i]), k.y + i * LH(k.font), t, a[i], b[i], 0xFFFFC080, 1);
 }
 static void set_outline(int c, int who) {   /* outline for character c's dialogue (who=0) or name (who=1) */
@@ -3215,6 +3478,15 @@ static void draw_box(int c, int text) {
 	int bh = box_h(), by = box_top();
 	SayCol k = say_col(c, by); unsigned tc = k.color;
 	draw_box_bg(by, bh);
+	int first = by + skin.dlg_y;                              /* where the text starts: the name stays above */
+	if (text >= 0 && ((skin.layout && skin.dlg_ya > 0) || box_slack(0, k.font) > 0)) {
+		int npg;
+		if (text == say_text && state != ST_MENU && (state == ST_SAY || back_state == ST_SAY)) { npg = nlines - say_page * say_ps; if (npg > say_ps) npg = say_ps; }
+		else { const char *a[MAXLINES], *b[MAXLINES]; npg = wrap(k.font, text == menu_caption ? menu_cap_text() : xs(text), k.w, a, b); if (npg > box_lines) npg = box_lines; }
+		const SayRow *r = say_row(c); int own = r && r->y != -99999;
+		if (skin.dlg_ya > 0) { if (!own) first = k.y = by + (bh - npg * LH(k.font)) * skin.dlg_ya / 1000; }
+		else { int low = box_slack(npg, k.font); by += low; bh -= low; first += low; if (!own) k.y += low; }
+	}
 	draw_side(c);
 	if (c >= 0 && c < nchar && chars[c].name >= 0) {
 		const char *nm = xs(chars[c].name);
@@ -3226,7 +3498,7 @@ static void draw_box(int c, int text) {
 				float w = skin.nb_w > tw + bd[0] + bd[2] ? skin.nb_w : tw + bd[0] + bd[2], h = LH(fn) + bd[1] + bd[3];
 				float x = gx + skin.name_x - w * skin.name_xa / 1000.f, y = by + skin.name_y;
 				if (x + w <= 0 || x >= SCR_W) goto no_name;               /* the game puts its name box off screen: hidden */
-				if (y + h > by + skin.dlg_y && skin.name_y >= 0) y = by + skin.dlg_y - h;   /* keep it off the first line */
+				if (y + h > first && skin.name_y >= 0) y = first - h;                       /* keep it off the first line */
 				if (skin.namebox >= 0) draw_frame(skin.namebox, x, y, w, h, bd, 0xFFFFFFFF);
 				if (x < 2) x = 2; if (x + w > SCR_W - 2) x = SCR_W - 2 - w;
 				draw_text(fn, x + bd[0], y + bd[1], nm, NULL, chars[c].color | 0xFF000000, 1);
@@ -3263,9 +3535,9 @@ static void draw_box(int c, int text) {
 }
 static int list_trunc;   /* the selected item did not fit its button */
 static void draw_text_fit(int fi, float x, float y, const char *t, int maxw, unsigned color) {
-	const char *e = t, *q = t; int w = 0, ell = text_w(&fonts[fi], "...", NULL);
+	const char *e = t, *q = t; float w = 0; int ell = text_w(&fonts[fi], "...", NULL);
 	if (text_w(&fonts[fi], t, NULL) <= maxw) { draw_text(fi, x, y, t, NULL, color, 1); return; }
-	while (*q) { const char *c0 = q; const Glyph *g = glyph(&fonts[fi], utf8(&q)); w += g ? g->adv : 0; if (w + ell > maxw) { e = c0; break; } e = q; }
+	while (*q) { const char *c0 = q; const Glyph *g = glyph(&fonts[fi], utf8(&q)); w += glyph_adv(&fonts[fi], g, NULL); if (w + ell > maxw) { e = c0; break; } e = q; }
 	draw_text(fi, x, y, t, e, color, 1);
 	draw_text(fi, x + text_w(&fonts[fi], t, e), y, "...", NULL, color, 1);
 }
@@ -3295,8 +3567,8 @@ static void draw_list(void) {
 		if (themed) {
 			int nx = gx + skin.nav_x; if (nx + w > SCR_W - 8) nx = SCR_W - 8 - w; if (nx < 8) nx = 8;
 			if (list.top < 100) nx = 24;                   /* game menus: a left column under the heading */
-			int sel = i == list.sel; unsigned c = sel ? skin.hover_col | 0xFF000000 : skin.idle_col | 0xFF000000;
-			if (sel) { fill_rect(nx - 6, y - 1, w + 12, ih, 0x60000000); focus_ring(nx - 6, y - 1, w + 12, ih); }
+			int sel = i == list.sel; unsigned c = sel ? focus_text_col(skin.hover_col, skin.idle_col) | 0xFF000000 : skin.idle_col | 0xFF000000;
+			if (sel) { fill_rect(nx - 6, y - 1, w + 12, ih, focus_plate(c, 0x60000000)); focus_ring(nx - 6, y - 1, w + 12, ih); }
 			mhit_add(nx - 6, y - 1, (w > SCR_W - nx - 8 ? SCR_W - nx - 8 : w) + 12, ih + gap, i);
 			draw_text_fit(FU, nx, y + 1, t, SCR_W - nx - 8, c);
 		} else {
@@ -3424,8 +3696,10 @@ static void draw_choices(int caption) {
 	for (int i = first; i < last; i++) {
 		int sel = i == list.sel;
 		mhit_add(rx, y, rw, hgt[i] + gap, i);
-		unsigned tc = themed ? (sel ? skin.ch_hover_col : skin.ch_idle_col) | 0xFF000000 : sel ? 0xFFFFFFFF : 0xFFD8D0D0;
+		unsigned tc = themed ? (sel ? focus_text_col(skin.ch_hover_col, skin.ch_idle_col) : skin.ch_idle_col) | 0xFF000000 : sel ? 0xFFFFFFFF : 0xFFD8D0D0;
 		if (themed) {
+			if (sel && skin.ch_hover < 0 && skin.ch_idle < 0 && focus_plate(tc, 0) >> 24)   /* no button pictures: text on our panel */
+				fill_rect(rx, y, rw, hgt[i], focus_plate(tc, 0));
 			draw_frame(sel && skin.ch_hover >= 0 ? skin.ch_hover : skin.ch_idle, rx, y, rw, hgt[i], skin.chb, 0xFFFFFFFF);
 			if (sel) focus_ring(rx, y, rw, hgt[i]);
 		} else {
@@ -3581,16 +3855,15 @@ static void render(void) {
 static unsigned pad_now, pad_prev, rep_t; static int pad_ly = 128;
 static unsigned m_eat;        /* mouse: buttons pressed() ignores this frame (a click on nothing, a click a button took) */
 static int pressed(unsigned b) { return (pad_now & b & ~m_eat) && !(pad_prev & b); }
-/* mouse mode: the stick moves the cursor. A worn stick rests off centre and jitters, so the rest position is
- * measured (calibrated on the first frames with the mode on, then a slow low-pass while the stick sits in the dead
- * zone, and re-centred after 4 s held steady just outside it) and subtracted; the dead zone follows the measured rest
- * noise (clamped 14..44). The input is low-passed (50 ms) against jitter; a cubic response gives 1-2 px moves at a
+/* mouse mode: the stick moves the cursor. A worn stick rests off centre and jitters, so its rest position is measured
+ * and subtracted, and the dead zone follows its noise, at least the "Stick dead zone" setting (stick_rest.h).
+ * The input is low-passed (50 ms) against jitter; a cubic response gives 1-2 px moves at a
  * small tilt and the full speed at full tilt (faster after a moment there); over a button (list row, screen focus
  * box) the cursor slows (sticky targets). L / R move the focus like without the cursor
  * (and hide it). Pushing on past the top / bottom edge scrolls (pad_ly). */
 static int m_target(void);                  /* screen.c: the cursor is over a button */
-static float m_cx, m_cy, m_noise = 4;       /* the stick's rest position (from 128) and its mean distance from it */
-static int m_cal;                           /* frames left of the initial calibration (0: done) */
+#include "stick_rest.h"
+static StickRest m_rest;                    /* the stick's rest position (from 128) and noise */
 static int m_wheel;                         /* mouse wheel notch this frame (d-pad Up -1 / Down +1, repeats) */
 /* mouse mode: does the d-pad move a focus now (the keyboard, a built-in list, screens that take focus input; set by
  * screen.c's scr_input)? Then a d-pad / L press hides the cursor (as Ren'Py hides the mouse on keyboard use) and the
@@ -3604,29 +3877,13 @@ static int m_nav_ok(void) {
 }
 
 static void mouse_update(const SceCtrlData *pad) {
-	static int was_on; static unsigned t_last, steady_t, rep_t0, rep_last; static float hold, sx, sy, px, py, ax, ay;
-	if (!prefs.mouse) { m_active = 0; was_on = 0; return; }
+	static unsigned t_last, rep_t0, rep_last; static float hold, sx, sy; static int blocked;
+	if (!prefs.mouse) { m_active = 0; m_rest.on = 0; sx = sy = 0; return; }
 	/* real frame time, capped at 0.1 s (a slow screen, e.g. a long chat log at <10 fps, must not slow the cursor;
 	 * the cap only guards against a jump after a pause/suspend) */
 	unsigned t = now_ms(); float dt = !t_last ? 1 / 60.f : t - t_last < 100 ? (t - t_last) / 1000.f : 0.1f; t_last = t;
 	m_wheel = 0;
-	float rx = (int)pad->Lx - 128, ry = (int)pad->Ly - 128;
-	if (!was_on) { was_on = 1; m_cal = 20; ax = ay = 0; sx = sy = 0; }
-	if (m_cal) {             /* the first 20 frames: the thumb is usually off the stick; a reading far off is a push */
-		if (fabsf(rx) < 48 && fabsf(ry) < 48) { ax += rx; ay += ry; if (!--m_cal) { m_cx = ax / 20; m_cy = ay / 20; } }
-		else m_cal = 0;
-	}
-	float dz = m_noise * 3 + 8; if (dz < 14) dz = 14; if (dz > 44) dz = 44;
-	float ex = rx - m_cx, ey = ry - m_cy, e = sqrtf(ex * ex + ey * ey);
-	if (e < dz) {                                         /* at rest: follow the centre slowly (~2 s), learn the noise */
-		float a = dt * 0.5f; m_cx += ex * a; m_cy += ey * a; m_noise += (e - m_noise) * dt * 0.7f;
-		steady_t = 0;
-	} else if (e < 48 && fabsf(rx - px) <= 3 && fabsf(ry - py) <= 3) {   /* held dead still just outside: a new rest? */
-		if (!steady_t) steady_t = t;
-		else if (t - steady_t > 4000) { m_cx = rx; m_cy = ry; steady_t = 0; }
-	} else steady_t = 0;
-	if (fabsf(rx - px) > 3 || fabsf(ry - py) > 3) steady_t = 0;
-	px = rx; py = ry;
+	float ex, ey, dz = stick_rest(&m_rest, (int)pad->Lx - 128, (int)pad->Ly - 128, dt, blocked, prefs.mdz, &ex, &ey);
 	float f = dt / (dt + 0.05f); sx += (ex - sx) * f; sy += (ey - sy) * f;   /* jitter low-pass */
 	float mag = sqrtf(sx * sx + sy * sy);
 	if (!m_active) m_focus_pos(&m_x, &m_y);               /* hidden: on the focus, the stick goes on from there */
@@ -3637,13 +3894,16 @@ static void mouse_update(const SceCtrlData *pad) {
 		float boost = hold > 0.35f ? 1 + (hold - 0.35f) * 2 : 1; if (boost > 2) boost = 2;
 		float v = 6 + (54 + 50 * prefs.mspeed) * k * k * k * boost;   /* px/s: 6 at the edge of the dead zone, 210 full tilt (speed 3) */
 		if (m_active && m_target()) v *= 0.45f;
-		float oy = m_y;
+		float ox = m_x, oy = m_y;
 		m_x += sx / mag * v * dt; m_y += sy / mag * v * dt;
 		if (m_x < 0) m_x = 0; if (m_x > SCR_W - 1) m_x = SCR_W - 1;
 		if (m_y < 0) m_y = 0; if (m_y > SCR_H - 1) m_y = SCR_H - 1;
-		if (m_active && oy == m_y && ((m_y <= 0 && sy < -dz) || (m_y >= SCR_H - 1 && sy > dz))) pad_ly = pad->Ly;
+		blocked = m_active && ox == m_x && oy == m_y;
+		if (m_active && oy == m_y && ((m_y <= 0 && sy < -dz) || (m_y >= SCR_H - 1 && sy > dz))) {
+			pad_ly = 128 + (int)ey; if (pad_ly < 0) pad_ly = 0; if (pad_ly > 255) pad_ly = 255;   /* (from the rest position: drift doesn't scroll) */
+		}
 		m_active = 1;
-	} else hold = 0;
+	} else { hold = 0; blocked = 0; }
 	unsigned dp = pad_now & 0xF0; static unsigned dp_prev; unsigned dp_new = dp & ~dp_prev; dp_prev = dp;   /* (pad_prev loses the d-pad bits below) */
 	{
 		int nav = m_nav_ok();
@@ -3839,7 +4099,7 @@ static void begin_game(void) {
 	vm_frames_clear(); in_focus = in_focus_f = 0; boot_phase = 0;
 	py_run_init();
 	scr_reset();
-	sp = 0; nshown = nprev = 0; memset(atl_base, 0, sizeof atl_base); pc = start_pc; nhist = 0; box_hidden = 0; voice_n = 0; line_voice_n = 0; nvl_n = 0; cam_prog = -1; say_char = say_text = -1; say_keep = 0;
+	sp = 0; nshown = nprev = 0; atl_base_clear(); pc = start_pc; nhist = 0; box_hidden = 0; voice_n = 0; line_voice_n = 0; nvl_n = 0; cam_prog = -1; cam_base.valid = 0; say_char = say_text = -1; say_keep = 0;
 	{	/* testing: <game>/jump.txt names a label the new game starts at (the rig reaches deep scenes directly) */
 		char p[320]; int l; snprintf(p, sizeof p, "%s/jump.txt", game_dir); unsigned char *a = slurp(p, &l);
 		if (a) {     /* "<label> [var=value ...]": a string value is one of the game's strings, else a number */
@@ -3916,7 +4176,7 @@ static void update(void) {
 	if (pers_dirty && !mem_low() && !(card_busy_t && now_ms() - card_busy_t < 1000) && (state == ST_SAY || state == ST_MENU || state == ST_TITLE || state == ST_END)) pers_save();
 	mem_low();                                             /* the floors are polled every 250 ms (frees at MEM_SOFT) */
 	deferred_writes();
-	for (int c = 0; c < VN_CLIPS; c++) if (clip_queue[c] >= 0 && !vn_clip_busy(c)) { int f = clip_queue[c]; clip_queue[c] = -1; sound_play(c, f, 0); clip_loopf[c] = -1; }
+	clips_tick();
 #ifdef VN_HOST
 	if (vnh_jump[0]) { int t = label_by_name(vnh_jump); fprintf(stderr, "vnhost: jump %s -> %d\n", vnh_jump, t); vnh_jump[0] = 0; if (t >= 0) { s_goto(t); return; } }
 #endif
@@ -4102,11 +4362,12 @@ static int callback_thread(SceSize args, void *argp) {
 static void log_stats(const char *when) {
 	lq_flush();
 	mem_sample();
-	lr_printf("stats", "%s heap_peak_kb=%u tex_kb=%u tex_peak_kb=%u budget_kb=%u textures=%d loads=%u preloads=%u avg_load_us=%u max_load_us=%u evictions=%u over_budget=%u misses=%u slow_trans=%u audio=[%s blocks=%u underruns=%u voice_underruns=%u max_dec_us=%u max_read_us=%u reopens=%u]",
+	lr_printf("stats", "%s heap_peak_kb=%u tex_kb=%u tex_peak_kb=%u budget_kb=%u textures=%d loads=%u preloads=%u avg_load_us=%u max_load_us=%u evictions=%u over_budget=%u misses=%u slow_trans=%u audio=[%s blocks=%u underruns=%u voice_underruns=%u max_dec_us=%u max_read_us=%u reopens=%u track_changes=%u wake_gaps=%u gap_ms=%u mix_us=%u max_mix_us=%u]",
 	          when, heap_peak / 1024, tex_bytes / 1024, tex_peak / 1024, tex_budget / 1024, ntex, tex_loads, preloads, tex_loads ? tex_load_us_total / tex_loads : 0,
 	          tex_load_us_max, tex_evictions, tex_over_budget, misses, tr_slow_frames,
 	          vn_audio_status(), vn_audio_stats.blocks, vn_audio_stats.underruns, vn_audio_stats.voice_underruns, vn_audio_stats.max_decode_us,
-	          vn_audio_stats.max_read_us, vn_audio_stats.reopens);
+	          vn_audio_stats.max_read_us, vn_audio_stats.reopens, vn_audio_stats.changes, vn_audio_stats.wake_gaps, vn_audio_stats.gap_blocks * 1024 / 44,
+	          vn_audio_stats.blocks ? vn_audio_stats.mix_us / vn_audio_stats.blocks : 0, vn_audio_stats.max_mix_us);
 	struct mallinfo mi = mallinfo();
 	lr_printf("heap", "%s in_use_kb=%u", when, (unsigned)mi.uordblks / 1024);
 	fstat_log(&fs_per, when);

@@ -6,11 +6,12 @@
  * variables, the call frames, every running eval() stack, class attributes and a few C temporaries.
  * Game functions and methods are subroutines (OP_PRET ends one) run by a nested run() with their own locals frame. */
 
-enum { E_COPY = 24, E_LOC, E_GETATTR, E_SETATTR, E_NEW, E_CALL, E_MCALL, E_ISINST, E_HASATTR, E_SLICE, E_CLASS, E_TYPEIS,
+enum { E_LOC = 25, E_GETATTR, E_SETATTR, E_NEW, E_CALL, E_MCALL, E_ISINST, E_HASATTR, E_SLICE, E_CLASS, E_TYPEIS,
        E_LISTOF, E_GETATTRD, E_JF, E_JMP,
        /* round 2: run-time strings, attributes / variables by name, comprehensions, list helpers, input focus, actions */
        E_STROF, E_INTOF, E_FLTOF, E_CAT, E_FMT, E_GETATTRN, E_SETATTRN, E_STORE, E_ITER, E_CAPPEND, E_CSET, E_CEND, E_AGG,
-       E_INFOCUS, E_RUNACT, E_MEASURE, E_NONE };
+       E_INFOCUS, E_RUNACT, E_MEASURE, E_NONE, E_AUDPOS, E_COPY };       /* (E_COPY was 24, vn.c's E_SCRSHOWN: dict(x) never worked) */
+static double aud_pos(const char *ch);
 static void s_measure_screen(int sid, float aw, float ah, float *w, float *h);
 enum { VT_INT, VT_STR, VT_LIST, VT_DICT, VT_FLT, VT_OBJ, VT_CLS, VT_NONE = 8 };     /* VT_NONE: Python's None (value 0; not equal to 0) */
 #define IS_HEAP(f) ((f) == VT_LIST || (f) == VT_DICT || (f) == VT_OBJ)
@@ -645,6 +646,10 @@ static int py_op(int op, int e, int *st, int *sf, int *pn) {
 		}
 		n = base; st[n] = r; sf[n] = rf; n++; break; }
 	case E_STROF: if (!n) return -1; if (sf[n - 1] != VT_STR) { st[n - 1] = rs_of(st[n - 1], sf[n - 1]); sf[n - 1] = VT_STR; } break;
+	case E_AUDPOS: {              /* renpy.music.get_pos(channel) -> seconds, None when nothing plays */
+		if (!n) return -1; double p = aud_pos(sf[n - 1] == VT_STR ? S_(st[n - 1]) : "music");
+		if (p < 0) { st[n - 1] = 0; sf[n - 1] = VT_NONE; } else { st[n - 1] = fv((float)p); sf[n - 1] = VT_FLT; }
+		break; }
 	case E_INTOF: case E_FLTOF: {
 		if (!n) return -1; int v = st[n - 1], f = sf[n - 1];
 		if (f == VT_STR) {

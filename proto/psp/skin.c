@@ -6,7 +6,7 @@
 static int gui(const char *k, int d) { for (int i = 0; i < ngui; i++) if (!strcmp(str[gui_key[i]], k)) return gui_val[i]; return d; }
 typedef struct {
 	int layout, textbox, namebox, ch_idle, ch_hover, frame, ov_main, ov_game, gm_bg;
-	int choice_x, choice_w, choice_bd, tb_h, tb_ya, name_x, name_y, name_xa, nb[4], nb_w, dlg_x, dlg_y, dlg_w, dlg_xa, ch_w, ch_sp, chb[4], ch_xa, nav_x;
+	int choice_x, choice_w, choice_bd, tb_h, tb_ya, name_x, name_y, name_xa, nb[4], nb_w, dlg_x, dlg_y, dlg_w, dlg_xa, ch_w, ch_sp, chb[4], ch_xa, nav_x, tb_ph, tb_pya, tb_px, dlg_ya;
 	unsigned text_col, ch_idle_col, ch_hover_col, idle_col, hover_col, accent;
 } Skin;
 static Skin skin;
@@ -20,6 +20,9 @@ static void skin_init(void) {
 	k->textbox = gui("textbox", -1); k->namebox = gui("namebox", -1); k->ch_idle = gui("choice_idle", -1); k->ch_hover = gui("choice_hover", -1);
 	k->frame = gui("frame", -1); k->ov_main = gui("overlay_main", -1); k->ov_game = gui("overlay_game", -1); k->gm_bg = gui("game_menu_bg", -1);
 	k->tb_h = gui("textbox_height", 0); k->layout = k->textbox >= 0 || gui("textbox_none", 0); k->tb_ya = gui("textbox_yalign", 1000);
+	k->tb_ph = gui("textbox_pic_h", 0); k->tb_pya = gui("textbox_pic_yalign", 0);      /* a picture with its own height in the window (0: fills it) */
+	k->dlg_ya = gui("dialogue_yalign", 0);                                                        /* > 0: the page of text aligned in the window, not from dlg_y down */
+	k->tb_px = gui("textbox_pic_x", -99999);                                                      /* its left edge (-99999: centred) */
 	k->name_x = gui("name_xpos", 16); k->name_y = gui("name_ypos", -LH(FN)); k->name_xa = gui("name_xalign", 0);
 	const char *sides[4] = { "l", "t", "r", "b" }; char key[48];
 	for (int i = 0; i < 4; i++) { snprintf(key, sizeof key, "namebox_borders_%s", sides[i]); k->nb[i] = gui(key, 4); }
@@ -33,11 +36,11 @@ static void skin_init(void) {
 	k->ch_idle_col = (unsigned)gui("choice_button_text_idle_color", (int)k->idle_col); k->ch_hover_col = (unsigned)gui("choice_button_text_hover_color", (int)k->hover_col);
 	/* the dialogue column: the game's width, but never narrower than 3/4 of the screen (our font is relatively bigger) */
 	if (k->layout) {
-		/* a textbox picture narrower than the screen (drawn centred at its own width) bounds the column */
+		/* a textbox picture narrower than the screen (drawn at its own width) bounds the column */
 		int L = 8, R = gw - 8;
 		if (k->textbox >= 0 && k->textbox < nfile) {     /* its visible (cropped) part */
 			FileRec *t = &files[k->textbox]; int ok = t->w > 0 && t->w <= t->ow, vw = ok ? t->w : t->ow, vx = ok ? t->ox : 0;
-			if (vw < gw - 16) { L = (gw - t->ow) / 2 + vx + 6; R = L + vw - 12; }
+			if (vw < gw - 16) { L = (k->tb_px == -99999 ? (gw - t->ow) / 2 : k->tb_px) + vx + 6; R = L + vw - 12; if (L < 8) L = 8; if (R > gw - 8) R = gw - 8; }
 		}
 		int want = SCR_W * 3 / 4; if (want > R - L) want = R - L;
 		if (k->dlg_w < want && k->dlg_xa >= 300) { int grow = want - k->dlg_w; k->dlg_w = want; k->dlg_x -= grow / 2; }   /* centred text: both sides */
@@ -90,6 +93,17 @@ static void draw_frame(int f, float x, float y, float w, float h, const int *bd,
 static void draw_image_box(int f, float x, float y, float w, float h, unsigned color) {   /* stretched */
 	if (f < 0 || f >= nfile) return;
 	Tex *tx = get_tex(f); if (tx) draw_tex2(tx, x, y, w / files[f].ow, h / files[f].oh, color);
+}
+/* Readable focused text on the player's own dark menus. A game's hover colour assumes its own hover background
+ * (PIG: gui.hover_color "#000" over a light button), and a transparent one ("#0000") is drawn opaque here, so a dark
+ * or invisible hover text would vanish on our dark plate. Transparent -> the idle colour; dark (luma < 96) -> the
+ * focus plate becomes light (the idle colour when that is light, else white) so the dark text stands out on it. */
+static unsigned luma(unsigned c) { return ((c & 0xFF) * 299 + ((c >> 8) & 0xFF) * 587 + ((c >> 16) & 0xFF) * 114) / 1000; }
+static unsigned focus_text_col(unsigned hover, unsigned idle) { return (hover >> 24) ? hover : idle; }
+static unsigned focus_plate(unsigned text, unsigned dark_plate) {
+	if (luma(text) >= 96) return dark_plate;
+	unsigned idle = skin.idle_col;
+	return ((idle >> 24) && luma(idle) >= 160 ? idle & 0xFFFFFF : 0xFFFFFF) | 0xE0000000;
 }
 static void focus_ring(float x, float y, float w, float h) {
 	unsigned c = 0xE0FFFFFF;

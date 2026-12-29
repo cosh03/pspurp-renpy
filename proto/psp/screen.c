@@ -31,9 +31,10 @@ typedef struct {
 } SNode;
 /* a node's extension words, parsed once (screens.py EXT_KEYS) */
 enum { SX_BORD_L = 1, SX_BORD_T, SX_BORD_R, SX_BORD_B, SX_SBG, SX_SHBG, SX_IBG, SX_LEAD, SX_TXALIGN, SX_TYALIGN, SX_TALIGN, SX_ROT, SX_ALPHA, SX_ATL, SX_LSP, SX_FIT, SX_FG, SX_VP, SX_SFG, SX_DIMG, SX_DC, SX_DF, SX_BBASE, SX_BTHUMB, SX_BTHOFF, SX_BTHUMBH, SX_TXO, SX_TYO,
- SX_NAT, SX_BGW, SX_BGH, SX_BGX, SX_BGY, SX_VPID, SX_BVP, SX_BFLAGS, SX_BFG, SX_BAG, SX_BBB, SX_TBB, SX_TMIN, SX_BSTEP, SX_BVAR, SX_PDR, SX_PDB, SX_BGA, SX_FGW, SX_FGH, SX_FGX, SX_FGY, SX_FGA, SX_SAYW, SX_SCPS, SX_VADJ, SX_ONSHOW, SX_ONHIDE, SX_DCOL, SX_TRUNC, SX_GND, SX_DIMGH, SX_BFORE = 64, SX_BFOREH, SX_BAFT, SX_BAFTH, SX_FBB, SX_ABB };
+ SX_NAT, SX_BGW, SX_BGH, SX_BGX, SX_BGY, SX_VPID, SX_BVP, SX_BFLAGS, SX_BFG, SX_BAG, SX_BBB, SX_TBB, SX_TMIN, SX_BSTEP, SX_BVAR, SX_PDR, SX_PDB, SX_BGA, SX_FGW, SX_FGH, SX_FGX, SX_FGY, SX_FGA, SX_SAYW, SX_SCPS, SX_VADJ, SX_ONSHOW, SX_ONHIDE, SX_DCOL, SX_TRUNC, SX_GND, SX_DIMGH, SX_BFORE = 64, SX_BFOREH, SX_BAFT, SX_BAFTH, SX_FBB, SX_ABB, SX_OL, SX_OLC };
 typedef struct { short bl, bt, br, bb; int sbg, shbg, ibg, lead, txa, tya, talign, rot, alpha, atl, lsp, fit, fg, vp, sfg, dimg, bbase, bthumb, bthoff, bthumbh, txo, tyo,
- 	nat, bgw, bgh, bgx, bgy, vpid, bvp, bflags, bfg, bag, bbb, tbb, tmin, bstep, bvar, pdr, pdb, bga, fgw, fgh, fgx, fgy, fga, sayw, scps, vadj, onshow, onhide, dcol, trunc, gnd, dimgh, bfore, bforeh, baft, bafth, fbb, abb; } SExt;   /* pdr / pdb: right / bottom padding minus left / top (4-tuple padding) */
+ 	nat, bgw, bgh, bgx, bgy, vpid, bvp, bflags, bfg, bag, bbb, tbb, tmin, bstep, bvar, pdr, pdb, bga, fgw, fgh, fgx, fgy, fga, sayw, scps, vadj, onshow, onhide, dcol, trunc, gnd, dimgh, bfore, bforeh, baft, bafth, fbb, abb, ol, olc; } SExt;   /* pdr / pdb: right / bottom padding minus left / top (4-tuple padding) */
+ /* ol / olc: the text's outline (px, -1 = none and no shadow, 0 = the player's own shadow rule) / its ABGR colour */
  /* nat: slots holding a plain image, drawn at its own size (NAT_*); bgw..bgy: a Frame() background's own size / offset;
   * vpid: viewport id (string); bvp: the viewport a bar shows (string); bflags 1 vertical 2 inverted; bfg / bag: gutters;
   * bbb / tbb: base / thumb Frame borders (packed bytes l t r b); tmin: thumb minimum; bstep / bvar: a movable bar */
@@ -53,6 +54,7 @@ typedef struct { int scr, call; unsigned t0; int layer, during, transient, seria
 static SShown sshown[MAXSS]; static int nsshown;
 static int scr_resume_pc = -1, scr_focus = -1, scr_title_on, scr_auto_n;
 static int s_prev_focus = -1, s_prev_key, s_prev_serial;     /* the focus before a called / modal screen was shown */
+static int s_act_show;          /* a pressed button's actions are running: a screen they show is a popup that takes the focus */
 static int s_foc_index(void);
 /* focusables of the current layout pass */
 #define MAXFOC 320
@@ -168,6 +170,7 @@ static void scr_load(void) {
  case SX_BGA: x->bga = v; break; case SX_FGW: x->fgw = v; break; case SX_FGH: x->fgh = v; break; case SX_FGX: x->fgx = v; break; case SX_FGY: x->fgy = v; break; case SX_FGA: x->fga = v; break; case SX_SAYW: x->sayw = v; break; case SX_SCPS: x->scps = v; break;
  case SX_VADJ: x->vadj = v; break; case SX_ONSHOW: x->onshow = v; break; case SX_ONHIDE: x->onhide = v; break; case SX_DCOL: x->dcol = v; break; case SX_TRUNC: x->trunc = v; break; case SX_GND: x->gnd = v; break; case SX_DIMGH: x->dimgh = v; break;
  case SX_BFORE: x->bfore = v; break; case SX_BFOREH: x->bforeh = v; break; case SX_BAFT: x->baft = v; break; case SX_BAFTH: x->bafth = v; break; case SX_FBB: x->fbb = v; break; case SX_ABB: x->abb = v; break;
+ case SX_OL: x->ol = v; break; case SX_OLC: x->olc = v; break;
 			}
 		}
 	}
@@ -265,7 +268,9 @@ static void scr_show(int id, int call, const int *pv, int np) {
 		s_follow = 0;
 		/* Ren'Py moves no focus when a screen is shown; a called / modal one gets the first focus here unless it has
 		 * no buttons (block_progression over a chat: the focus went back to the start every hint) */
-		if (call || (d->flags & SF_MODAL)) { if (scr_focus >= 0) { s_prev_focus = scr_focus; s_prev_key = scr_focus_key; s_prev_serial = s_serial; } scr_focus = -1; }
+		/* also a screen a pressed button shows (Confirm's non-modal confirm screen over a called screen: Cross pressed
+		 * the button under it again); the old focus comes back when it has no buttons */
+		if (call || (d->flags & SF_MODAL) || s_act_show) { if (scr_focus >= 0) { s_prev_focus = scr_focus; s_prev_key = scr_focus_key; s_prev_serial = s_serial; } scr_focus = -1; }
 	}
 	s_hid_id = -1;
 	if (d->root >= 0 && sxs && sxs[d->root].onshow > 0 && s_nonshow < 8 && !s_restoring) s_onshow_q[s_nonshow++] = sxs[d->root].onshow;
@@ -415,6 +420,7 @@ static void s_draw_file(int f, float x, float y, float w, float h, unsigned colo
 		}
 		return;
 	}
+	if (fr->kind == 11) { draw_parts(f, x, y, w, h, color); return; }
 	if (fr->kind == 9) {                 /* group: children at their offsets, scaled with the box */
 		int g = grp_of(f); if (g < 0 || !fr->ow || !fr->oh) return;
 		float sx = w / fr->ow, sy = h / fr->oh;
@@ -482,7 +488,7 @@ static void s_draw_bg(int f, float x, float y, float w, float h, unsigned color,
 static void s_draw_slot(int f, float x, float y, float w, float h, const SExt *e, int natbit) {
 	int ef = ent_file(f);
 	if (!s_file_ok(ef)) return;
-	if (e && (e->nat & natbit) && (files[ef].kind == 0 || files[ef].kind == 9 || files[ef].kind == 10) && files[ef].ow && files[ef].oh) {
+	if (e && (e->nat & natbit) && (files[ef].kind == 0 || files[ef].kind == 9 || files[ef].kind == 10 || files[ef].kind == 11) && files[ef].ow && files[ef].oh) {
 		s_draw_file(f, x, y, files[ef].ow, files[ef].oh, 0xFFFFFFFF); return;
 	}
 	if (e) {      /* the slot's own size / alignment / offset inside the window (bg: bgw.., fg: fgw..) */
@@ -544,9 +550,9 @@ static const char *s_trunc(const char *t, int fi, float maxw) {
 	k ^= 1; int l = (int)strlen(t); if (l > 250) l = 250;
 	float ew = text_w(&fonts[fi], "...", NULL);
 	if (!strchr(t, MK)) {        /* plain text: one walk, the longest prefix (whole characters) that fits with the "..." */
-		const char *q = t; int w = 0, best = 0;
+		const char *q = t; float w = 0; int best = 0;
 		while (q < t + l) {
-			const char *c0 = q; int ga = glyph_adv(&fonts[fi], glyph(&fonts[fi], utf8(&q)), NULL);
+			const char *c0 = q; float ga = glyph_adv(&fonts[fi], glyph(&fonts[fi], utf8(&q)), NULL);
 			if (q > t + l) break;                                     /* (a character cut by the 250 byte limit) */
 			w += ga; if (w + ew > maxw) { (void)c0; break; }
 			best = (int)(q - t);
@@ -732,7 +738,9 @@ static void s_measure_calc(int ni, float aw, float ah, float *ow, float *oh) {
 	case T_IMAGE: case T_IMAGEBUTTON: case T_IMAGEMAP: {
 		int f = s_file_ok(s_img(ni)) ? s_img(ni) : n->hover;
 		if (s_file_ok(f) && files[f].kind == 7) f = ent_file(f);          /* run-time switch: the picture it shows now */
-		if (s_file_ok(f) && (files[f].kind == 0 || files[f].kind == 9 || files[f].kind == 10)) { w = files[f].ow; h = files[f].oh; }
+		/* kind 6: an animated `image x:` ATL block (frame loop) has its own size like a picture (PIG's shuffling die
+		 * `add "shuffle" zoom 0.3` filled the screen); movies (5) keep taking the area (main-menu backgrounds) */
+		if (s_file_ok(f) && (files[f].kind == 0 || files[f].kind == 9 || files[f].kind == 10 || files[f].kind == 11 || (files[f].kind == 6 && files[f].ow > 0))) { w = files[f].ow; h = files[f].oh; }
 		else if (s_file_ok(f) && files[f].kind == 8) { char tb[160]; dyn_text(&files[f], tb, sizeof tb, &w, &h); }
 		else if (s_file_ok(f)) { w = aw; h = ah; s_mdep = 1; }
 		break; }
@@ -874,7 +882,7 @@ static void s_text_draw(const SNode *n, float x, float y, float w, float px, flo
 	if (s_text_wrapw > 0) maxw = s_text_wrapw - 2 * px - s_x(n)->pdr;
 	if (maxw > SCR_W - 8) maxw = SCR_W - 8;                  /* never wider than the screen: wrapped narrower */
 	if (s_x(n)->trunc) t = s_trunc(t, fi, w - 2 * px - s_x(n)->pdr);
-	{ const Glyph *sg = glyph(&fonts[fi], ' '); wrap_slack = s_text_wrapw > 0 ? 0 : glyph_adv(&fonts[fi], sg, NULL); }   /* (a box re-wrapped at its own width: greedy) */
+	{ const Glyph *sg = glyph(&fonts[fi], ' '); wrap_slack = s_text_wrapw > 0 ? 0 : (int)(glyph_adv(&fonts[fi], sg, NULL) + 0.5f); }   /* (a box re-wrapped at its own width: greedy) */
 	int lws[MAXLINES], nl = text_lay(fi, t, maxw > 8 ? (int)maxw : 8, a, b, lws); wrap_slack = 0;
 	const SExt *e = s_x(n); int lh = fonts[fi].lineh + e->lead, cut = -1;
 	if (s_text_fit && nl > 1 && !(t == say_buf && s_say_node(n))) {
@@ -912,6 +920,9 @@ static void s_text_draw(const SNode *n, float x, float y, float w, float px, flo
 	/* the 1 px black shadow helps light text on busy pictures; on dark text it only thickens the strokes (Ren'Py draws
 	 * none unless the style asks) */
 	int shd = ((col & 255) + 2 * ((col >> 8) & 255) + ((col >> 16) & 255)) / 4 >= 110;
+	int ol_keep = text_outline; unsigned olc_keep = text_outline_col;
+	if (e->ol > 0) { shd = 1; text_outline = e->ol; text_outline_col = (unsigned)e->olc; }    /* the style's own outline */
+	else if (e->ol < 0) shd = 0;                                                             /* `outlines []` */
 	const char *lim = NULL;
 	if (t == say_buf && s_say_node(n)) { if (e->scps > 0) say_cps_over = e->scps; lim = state == ST_SAY ? say_lim() : say_buf + strlen(say_buf); }   /* the line types out */
 	for (int i = 0; i < nl; i++) {
@@ -920,6 +931,7 @@ static void s_text_draw(const SNode *n, float x, float y, float w, float px, flo
 		draw_line(fi, lx, ty + i * (lh + e->lsp) + e->lead, t, a[i], lim && b[i] > lim ? lim : b[i], col, shd);      /* line_leading: space above every line */
 		(void)cut;
 	}
+	text_outline = ol_keep; text_outline_col = olc_keep;
 	txr_prio = keep;
 }
 
@@ -1504,12 +1516,13 @@ static void scr_run_actions(int off) {
 			break; }
 		case A_TOGGLESCREEN: if (scr_find(a->a) >= 0) scr_hide(a->a); else scr_show(a->a, 0, NULL, 0); break;
 		case A_PLAY:
-			if (a->a == 0) music_request(VN_PLAY, &a->b, 1, 0, 0, 1);
-			else if (a->a != 2) sound_play(a->a == 1 ? 0 : a->a == 3 ? 1 : 2, a->b, 0);
+			{ int f[16], k = aud_items(&a->b, 1, a->a, f, 16);
+			if (a->a == 0) music_request(VN_PLAY, f, k, 0, 0, 1);
+			else if (a->a != 2) clips_play(aud_slot(a->a), f, k, 0); }
 			break;
 		case A_STOP:
 			if (a->a == 0) music_request(VN_STOP, NULL, 0, 0, 300, 0);
-			else if (a->a != 2) vn_clip_stop(a->a == 1 ? 0 : a->a == 3 ? 1 : 2);
+			else if (a->a != 2) clips_stop(aud_slot(a->a));
 			break;
 		case A_JUMP: if (lq_ok(&lq_ret, -2 - a->a)) lr_printf("screen", "jump %d", a->a); s_goto(a->a); return;
 		case A_JUMPX: s_goto(a->isstr ? label_by_name(str[a->val < nstr ? a->val : nstr]) : -1); return;
@@ -1739,7 +1752,7 @@ static int scr_input(void) {
 	}
 	if (s_fire > 0) {
 		/* Ren'Py runs a timer's action and keeps handling input in the same interaction. Returning here every time
-		 * one fired swallowed the pad: a `timer 0.1 repeat True` (Killer Chat's block_progression, waiting for the
+		 * one fired swallowed the pad: a `timer 0.1 repeat True` (one game's block_progression, waiting for the
 		 * player to open a channel) fires on every frame once frames take >= 100 ms on the PSP, so no press was ever
 		 * seen. Only when the action changed the interaction (a Return / Jump, a screen shown or hidden, a code
 		 * action still running) does the frame end here; otherwise the pad is read below as usual. */
@@ -1833,7 +1846,7 @@ static int scr_input(void) {
 		int called_btn = 0;
 		for (int i = 0; i < nsfoc && !called_btn; i++) for (int j = 0; j < nsshown; j++) if (sshown[j].scr == sfoc[i].scr && sshown[j].call) { called_btn = 1; break; }
 		if (state == ST_SCREEN && !called_btn) {
-			/* the called screen has no buttons (a wait for something done on the screens under it, Killer Chat's
+			/* the called screen has no buttons (a wait for something done on the screens under it, one game's
 			 * block_progression): start in their content (the first viewport's buttons: a channel list), not in a
 			 * top bar */
 			for (int i = top; i < nsfoc; i++) if (sfoc[i].grp >= 0) { top = i; break; }
@@ -1894,7 +1907,7 @@ static int scr_input(void) {
 		if (n->type == T_BAR) return 1;            /* (Cross on a bar: nothing; Left / Right move it) */
 		if (n->type == T_INPUT) { int obj; const char *t = s_input_text(n, &obj); if (obj) { s_in_ret = scr_focus; s_in_ret_key = scr_focus_key; in_focus = obj; in_focus_f = VT_OBJ; input_begin_screen(obj, t, n->key, n->idle, n->hover); } return 1; }
 		int f0 = in_focus, fnode = scr_focus; in_focus_how = -1;
-		scr_run_actions(n->action);
+		s_act_show = 1; scr_run_actions(n->action); s_act_show = 0;
 		if (in_focus_how == 2 && in_focus && in_focus != f0) { s_in_btn = fnode; s_in_btn_scr = fo->scr; s_in_btn_obj = in_focus; }
 	}
 	return 1;
